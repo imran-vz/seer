@@ -51,12 +51,7 @@ pub fn suggest(file_name: &str) -> Option<String> {
 /// (without its extension). `None` if there is no marker to cut the title at.
 pub fn parse(stem: &str) -> Option<Identity> {
     let tokens = tokenize(stem);
-    let imdb = tokens.iter().find(|t| is_imdb_id(t)).map(|t| {
-        let id = t.to_lowercase();
-        id.trim_start_matches("imdbid-")
-            .trim_start_matches("imdb-")
-            .to_owned()
-    });
+    let imdb = tokens.iter().find_map(|t| imdb_id(t));
 
     // A title ends at the first of: an episode marker, the year, a release tag.
     let episode = tokens
@@ -65,7 +60,7 @@ pub fn parse(stem: &str) -> Option<Identity> {
         .find_map(|(i, t)| episode_marker(t).map(|e| (i, e)));
     let first_tag = tokens
         .iter()
-        .position(|t| is_release_tag(t) || is_imdb_id(t));
+        .position(|t| is_release_tag(t) || imdb_id(t).is_some());
     let limit = first_tag.unwrap_or(tokens.len());
     // The last year before any release tag, so "Blade Runner 2049 2017" keeps
     // 2049 in the title. A year in first place is the title itself ("1917").
@@ -180,17 +175,15 @@ fn as_year(word: &str) -> Option<u16> {
     (1900..=2099).contains(&year).then_some(year)
 }
 
-fn is_imdb_id(word: &str) -> bool {
+/// "tt0111161" from "tt0111161", "imdbid-tt0111161" or "IMDB-tt0111161".
+fn imdb_id(word: &str) -> Option<String> {
     let word = word.to_lowercase();
-    let digits = word
+    let id = word
         .trim_start_matches("imdbid-")
         .trim_start_matches("imdb-");
-    match digits.strip_prefix("tt") {
-        Some(number) => {
-            (7..=9).contains(&number.len()) && number.chars().all(|c| c.is_ascii_digit())
-        }
-        None => false,
-    }
+    let number = id.strip_prefix("tt")?;
+    ((7..=9).contains(&number.len()) && number.chars().all(|c| c.is_ascii_digit()))
+        .then(|| id.to_owned())
 }
 
 /// "S01E02", "s1e2" or "1x02".
@@ -211,114 +204,19 @@ fn episode_marker(word: &str) -> Option<(u32, u32)> {
 /// Words that describe the release, not the film.
 fn is_release_tag(word: &str) -> bool {
     let word = word.to_lowercase();
+    #[rustfmt::skip]
     const TAGS: &[&str] = &[
-        "480p",
-        "576p",
-        "720p",
-        "1080p",
-        "1080i",
-        "1440p",
-        "2160p",
-        "4320p",
-        "4k",
-        "8k",
-        "uhd",
-        "hd",
-        "hq",
-        "sd",
-        "hdr",
-        "hdr10",
-        "hdr10+",
-        "dv",
-        "dovi",
-        "sdr",
-        "10bit",
-        "8bit",
-        "bluray",
-        "blu-ray",
-        "bdrip",
-        "brrip",
-        "bdremux",
-        "remux",
-        "webrip",
-        "web-dl",
-        "webdl",
-        "web",
-        "hdrip",
-        "dvdrip",
-        "dvdscr",
-        "hdtv",
-        "hdcam",
-        "cam",
-        "hdts",
-        "ts",
-        "tc",
-        "predvd",
-        "pre-dvd",
-        "proper",
-        "repack",
-        "extended",
-        "unrated",
-        "remastered",
-        "imax",
-        "x264",
-        "x265",
-        "h264",
-        "h265",
-        "h.264",
-        "h.265",
-        "hevc",
-        "avc",
-        "av1",
-        "xvid",
-        "divx",
-        "vp9",
-        "aac",
-        "ac3",
-        "eac3",
-        "dd",
-        "dd+",
-        "ddp",
-        "dts",
-        "dts-hd",
-        "truehd",
-        "atmos",
-        "flac",
-        "mp3",
-        "opus",
-        "esub",
-        "esubs",
-        "msub",
-        "msubs",
-        "subs",
-        "dual",
-        "multi",
-        "dubbed",
-        "hindi",
-        "tamil",
-        "telugu",
-        "malayalam",
-        "kannada",
-        "english",
-        "bengali",
-        "marathi",
-        "punjabi",
-        "korean",
-        "japanese",
-        "french",
-        "german",
-        "spanish",
-        "italian",
-        "org",
-        "untouched",
-        "true",
-        "amzn",
-        "nf",
-        "dsnp",
-        "hmax",
-        "atvp",
-        "jiohs",
-        "zee5",
+        "480p", "576p", "720p", "1080p", "1080i", "1440p", "2160p", "4320p", "4k", "8k", "uhd",
+        "hd", "hq", "sd", "hdr", "hdr10", "hdr10+", "dv", "dovi", "sdr", "10bit", "8bit", "bluray",
+        "blu-ray", "bdrip", "brrip", "bdremux", "remux", "webrip", "web-dl", "webdl", "web",
+        "hdrip", "dvdrip", "dvdscr", "hdtv", "hdcam", "cam", "hdts", "ts", "tc", "predvd",
+        "pre-dvd", "proper", "repack", "extended", "unrated", "remastered", "imax", "x264", "x265",
+        "h264", "h265", "h.264", "h.265", "hevc", "avc", "av1", "xvid", "divx", "vp9", "aac", "ac3",
+        "eac3", "dd", "dd+", "ddp", "dts", "dts-hd", "truehd", "atmos", "flac", "mp3", "opus",
+        "esub", "esubs", "msub", "msubs", "subs", "dual", "multi", "dubbed", "hindi", "tamil",
+        "telugu", "malayalam", "kannada", "english", "bengali", "marathi", "punjabi", "korean",
+        "japanese", "french", "german", "spanish", "italian", "org", "untouched", "true", "amzn",
+        "nf", "dsnp", "hmax", "atvp", "jiohs", "zee5",
     ];
     TAGS.contains(&word.as_str())
         || word.starts_with("dd5") || word.starts_with("ddp5") || word.starts_with("aac2") || word.starts_with("aac5")

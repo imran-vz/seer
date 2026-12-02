@@ -1,5 +1,5 @@
-//! Seer's engine: file listing, media probing, bitrate analysis, caching, and
-//! Android devices over USB.
+//! Seer's engine: file listing, media probing, bitrate analysis, caching,
+//! previews and Android devices over USB.
 //!
 //! Nothing here knows about the UI. Every function is synchronous and safe to
 //! call from a background thread.
@@ -8,9 +8,12 @@ pub mod bitrate;
 pub mod cache;
 pub mod fingerprint;
 pub mod format;
+pub mod frames;
 pub mod fs;
+pub mod highlight;
 pub mod mtp;
 pub mod naming;
+pub mod preview;
 pub mod probe;
 pub mod recommend;
 pub mod remux;

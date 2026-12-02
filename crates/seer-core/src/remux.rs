@@ -27,25 +27,9 @@ impl Edits {
     }
 }
 
-/// Copies `input` to `output`, leaving out the streams whose indexes are in
-/// `remove`. Container tags, stream tags, dispositions and chapters are kept.
-/// On failure or cancellation the partial output is deleted.
-pub fn copy_without(
-    input: &Path,
-    output: &Path,
-    remove: &[usize],
-    cancel: &AtomicBool,
-    progress: impl FnMut(f32),
-) -> Result<()> {
-    let edits = Edits {
-        remove: remove.to_vec(),
-        ..Edits::default()
-    };
-    copy_with(input, output, &edits, cancel, progress)
-}
-
-/// Copies `input` to `output` with `edits` applied. On failure or
-/// cancellation the partial output is deleted.
+/// Copies `input` to `output` with `edits` applied. Container tags, stream
+/// tags, dispositions and chapters are kept. On failure or cancellation the
+/// partial output is deleted.
 pub fn copy_with(
     input: &Path,
     output: &Path,
@@ -94,10 +78,7 @@ fn copy(
     let mut target = ff::format::output(output)
         .with_context(|| format!("could not create {}", output.display()))?;
 
-    let duration = match source.duration() {
-        d if d > 0 => d as f64 / ffi::AV_TIME_BASE as f64,
-        _ => 0.0,
-    };
+    let duration = crate::probe::seconds(source.duration());
 
     // Output index for each input stream that is kept.
     let mut mapping: Vec<Option<usize>> = vec![None; source.nb_streams() as usize];

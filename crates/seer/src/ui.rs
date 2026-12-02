@@ -4,7 +4,7 @@
 //! - Text roles: [`title`], [`display`], [`section_header`].
 //! - Controls: [`Button`], [`IconButton`], [`Checkbox`], [`segmented`] (and
 //!   [`tabs`]), [`PopoverTrigger`], [`text_field`].
-//! - File glyphs: [`kind_glyph`] (and [`kind_glyph_in`], [`Glyph`]).
+//! - File glyphs: [`kind_glyph`] (and [`kind_glyph_large`], [`Glyph`]).
 //! - Rows and data: [`field_with_rail`] (and [`field_rail`]),
 //!   [`progress_bar`], [`share_bar`].
 //! - Navigation: [`Breadcrumb`].
@@ -192,11 +192,12 @@ fn anchor_probe(key: ElementId) -> impl IntoElement {
     .size_full()
 }
 
-/// [`Tip::tip`] for a control that also renders [`anchor_probe`] under
-/// `key`: the tooltip opens below the control rather than at the pointer.
+/// [`Tip::tip`], and for a control that also renders [`anchor_probe`]
+/// under `key`, a tooltip that opens below the control rather than at the
+/// pointer.
 fn anchored_tip<E: StatefulInteractiveElement>(
     element: E,
-    key: ElementId,
+    key: Option<ElementId>,
     label: impl Into<SharedString>,
     command: Option<Command>,
 ) -> E {
@@ -206,8 +207,9 @@ fn anchored_tip<E: StatefulInteractiveElement>(
         .tooltip(move |window, cx| {
             let (label, shortcut) = (label.clone(), shortcut.clone());
             let pointer = window.mouse_position();
-            let anchor = ANCHORS
-                .with_borrow(|anchors| anchors.get(&key).copied())
+            let anchor = key
+                .as_ref()
+                .and_then(|key| ANCHORS.with_borrow(|anchors| anchors.get(key).copied()))
                 .map(|bounds| (bounds, pointer));
             cx.new(|_| Tooltip {
                 label,
@@ -223,18 +225,7 @@ fn anchored_tip<E: StatefulInteractiveElement>(
 /// control has one: its name, and its shortcut when `command` has one.
 pub trait Tip: StatefulInteractiveElement + Sized {
     fn tip(self, label: impl Into<SharedString>, command: Option<Command>) -> Self {
-        let label = label.into();
-        let shortcut = command.and_then(platform::shortcut);
-        self.tooltip(move |_, cx| {
-            let (label, shortcut) = (label.clone(), shortcut.clone());
-            cx.new(|_| Tooltip {
-                label,
-                shortcut,
-                anchor: None,
-            })
-            .into()
-        })
-        .tooltip_show_delay(motion::TOOLTIP_DELAY)
+        anchored_tip(self, None, label, command)
     }
 }
 
@@ -243,24 +234,13 @@ impl<E: StatefulInteractiveElement> Tip for E {}
 // ---------------------------------------------------------------------------
 // Buttons
 
-/// Height and type size of a [`Button`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ButtonSize {
-    /// 22pt, 11pt text. Inspector, popovers, empty states, rows in a sheet.
-    Small,
-    /// 28pt, 13pt text. Titlebar and sheet footers.
-    #[default]
-    Regular,
-}
-
 /// What a [`Button`] means. Exactly one `Primary` per surface.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Variant {
+#[derive(Clone, Copy, PartialEq)]
+enum Variant {
     /// The default action: accent fill (inverted label when the accent is
     /// grey). Return triggers it in a sheet.
     Primary,
     /// Raised fill and a 1px border.
-    #[default]
     Secondary,
     /// No fill until hovered. For low-emphasis actions in dense places.
     Ghost,
@@ -285,7 +265,10 @@ pub struct Button {
     id: ElementId,
     label: SharedString,
     icon: Option<IconName>,
-    size: ButtonSize,
+    /// 22pt with 11pt text, for the inspector, popovers, empty states and
+    /// rows in a sheet. Otherwise 28pt with 13pt text, for the titlebar and
+    /// sheet footers.
+    small: bool,
     variant: Variant,
     disabled: bool,
     on: bool,
@@ -299,7 +282,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             icon: None,
-            size: ButtonSize::Regular,
+            small: false,
             variant: Variant::Secondary,
             disabled: false,
             on: false,
@@ -308,31 +291,24 @@ impl Button {
         }
     }
 
-    pub fn size(mut self, size: ButtonSize) -> Self {
-        self.size = size;
+    pub fn small(mut self) -> Self {
+        self.small = true;
         self
     }
 
-    /// Shorthand for `.size(ButtonSize::Small)`.
-    pub fn small(self) -> Self {
-        self.size(ButtonSize::Small)
-    }
-
-    pub fn variant(mut self, variant: Variant) -> Self {
-        self.variant = variant;
+    pub fn primary(mut self) -> Self {
+        self.variant = Variant::Primary;
         self
     }
 
-    pub fn primary(self) -> Self {
-        self.variant(Variant::Primary)
+    pub fn ghost(mut self) -> Self {
+        self.variant = Variant::Ghost;
+        self
     }
 
-    pub fn ghost(self) -> Self {
-        self.variant(Variant::Ghost)
-    }
-
-    pub fn destructive(self) -> Self {
-        self.variant(Variant::Destructive)
+    pub fn destructive(mut self) -> Self {
+        self.variant = Variant::Destructive;
+        self
     }
 
     /// A glyph before the label.
@@ -373,15 +349,15 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Theme::of(cx).clone();
-        let (height, padding, font, line, glyph) = match self.size {
-            ButtonSize::Small => (
+        let (height, padding, font, line, glyph) = match self.small {
+            true => (
                 size::CONTROL_SMALL,
                 size::BUTTON_PADDING_SMALL,
                 text::SMALL,
                 text::SMALL_LINE,
                 size::ICON_SMALL,
             ),
-            ButtonSize::Regular => (
+            false => (
                 size::CONTROL,
                 size::BUTTON_PADDING,
                 text::BODY,
@@ -487,7 +463,7 @@ impl RenderOnce for Button {
             })
             .child(self.label)
             .when_some(self.tip, |this, (label, command)| {
-                anchored_tip(this, key.clone(), label, command).child(anchor_probe(key))
+                anchored_tip(this, Some(key.clone()), label, command).child(anchor_probe(key))
             })
             .when_some(self.on_click.filter(|_| enabled), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
@@ -607,13 +583,7 @@ impl RenderOnce for IconButton {
             .id(self.id)
             .role(Role::Button)
             .aria_label(name)
-            .when(self.toggle, |this| {
-                this.aria_toggled(if self.on {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-            })
+            .when(self.toggle, |this| this.aria_toggled(self.on.into()))
             .when(!enabled, |this| this.aria_description("Unavailable"))
             .when_some(keys, |this, keys| this.aria_keyshortcuts(keys))
             .relative()
@@ -643,7 +613,7 @@ impl RenderOnce for IconButton {
                     }),
             )
             .child(anchor_probe(key.clone()));
-        anchored_tip(this, key, self.label, self.command)
+        anchored_tip(this, Some(key), self.label, self.command)
             .when_some(self.on_click.filter(|_| enabled), |this, handler| {
                 this.on_click(move |event, window, cx| handler(event, window, cx))
             })
@@ -850,10 +820,10 @@ impl Checkbox {
 }
 
 /// Moves focus one tab stop forward or back, and keeps it there only if it
-/// landed on another checkbox. True when focus moved.
-fn step_checkbox(forward: bool, window: &mut Window, cx: &mut App) -> bool {
+/// landed on another checkbox.
+fn step_checkbox(forward: bool, window: &mut Window, cx: &mut App) {
     let Some(from) = window.focused(cx) else {
-        return false;
+        return;
     };
     match forward {
         true => window.focus_next(cx),
@@ -866,7 +836,6 @@ fn step_checkbox(forward: bool, window: &mut Window, cx: &mut App) -> bool {
     if !on_checkbox {
         from.focus(window, cx);
     }
-    on_checkbox
 }
 
 impl RenderOnce for Checkbox {
@@ -897,11 +866,7 @@ impl RenderOnce for Checkbox {
             .border_color(gpui_kit::transparent_black())
             .m(-size::FOCUS_RING)
             .role(Role::CheckBox)
-            .aria_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
+            .aria_toggled(checked.into())
             .when_some(label, |this, label| this.aria_label(label))
             .when_some(description, |this, description| {
                 this.aria_description(description)
@@ -1030,11 +995,7 @@ fn segments<T: Copy + PartialEq + 'static>(
                 .focus_visible(move |s| s.shadow(focus))
                 .map(|this| match tabs {
                     true => this.role(Role::Tab).aria_selected(active),
-                    false => this.role(Role::RadioButton).aria_toggled(if active {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    }),
+                    false => this.role(Role::RadioButton).aria_toggled(active.into()),
                 })
                 .aria_label(*label)
                 .aria_position_in_set(i + 1)
@@ -1377,7 +1338,7 @@ impl RenderOnce for Breadcrumb {
                                     })
                                     .when(cut, |this| {
                                         let key = ElementId::Name("crumb-parent".into());
-                                        anchored_tip(this, key.clone(), label, None)
+                                        anchored_tip(this, Some(key.clone()), label, None)
                                             .child(anchor_probe(key))
                                     })
                                     .when_some(crumb.on_click, |this, handler| {
@@ -1411,7 +1372,7 @@ impl RenderOnce for Breadcrumb {
                     .text_color(t.label)
                     .when(current_cut, |this| {
                         let key = ElementId::Name("crumb-current".into());
-                        anchored_tip(this, key.clone(), current.label.clone(), None)
+                        anchored_tip(this, Some(key.clone()), current.label.clone(), None)
                             .child(anchor_probe(key))
                     })
                     .child(current.label),
@@ -1442,7 +1403,7 @@ enum MenuGlyph {
 /// ui::MenuButton::new("main-menu", IconName::Menu, "Main Menu")
 ///     .track_focus(&self.main_menu_focus)
 ///     .menu(move |menu, window, cx| {
-///         ui::command_menu_with(menu, Some(list.clone()), availability, window, cx)
+///         ui::command_menu_with(menu, list.clone(), availability, window, cx)
 ///     })
 /// ```
 #[derive(IntoElement)]
@@ -1565,7 +1526,9 @@ impl RenderOnce for MenuButton {
             // A button that opens a menu says whether the menu is open.
             .aria_expanded(self.open)
             // No tooltip over its own open menu.
-            .when(!self.open, |this| anchored_tip(this, key, self.label, None))
+            .when(!self.open, |this| {
+                anchored_tip(this, Some(key), self.label, None)
+            })
     }
 }
 
@@ -1698,20 +1661,16 @@ pub fn menu_item(
 /// (`actions::main_menu_extras`), for the "Main Menu" button on desktops
 /// without a menu bar. Each item is enabled and checked from
 /// `availability`, the same state the context menu and the Mac menu bar
-/// follow; build it when the menu opens. Commands go to `target` (pass the
-/// file list's focus handle so its commands reach it), else to wherever
-/// focus was.
+/// follow; build it when the menu opens. Commands go to `target`: pass the
+/// file list's focus handle so its commands reach it.
 pub fn command_menu_with(
     menu: PopupMenu,
-    target: Option<FocusHandle>,
+    target: FocusHandle,
     availability: actions::Availability,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let menu = match target {
-        Some(handle) => menu.action_context(handle),
-        None => menu,
-    };
+    let menu = menu.action_context(target);
     let item = move |entry: &actions::Entry| match *entry {
         actions::Entry::Command {
             label,
@@ -1979,26 +1938,11 @@ pub fn glyph_inks(kind: Glyph, selection_ink: Option<Hsla>, t: &Theme) -> (Hsla,
 /// Seer's file glyph for a list row: a stroked document (a folder for
 /// folders) `size::ICON` square, with a small inner mark for its kind: a
 /// play triangle (video), a wave (audio), lines (text), caption lines
-/// (subtitles), a frame (images), nothing (others). `selected` draws it in
-/// `on_selection`; a row whose selection is inactive uses
-/// [`kind_glyph_in`] with `on_selection_inactive`.
-pub fn kind_glyph(kind: Glyph, selected: bool, cx: &App) -> impl IntoElement {
-    let ink = selected.then(|| Theme::of(cx).on_selection);
-    kind_glyph_in(kind, ink, cx)
-}
-
-/// [`kind_glyph`] with an explicit selection ink: `None` on an unselected
-/// row, else the row's `on_selection` or `on_selection_inactive`.
-pub fn kind_glyph_in(kind: Glyph, selection_ink: Option<Hsla>, cx: &App) -> impl IntoElement {
-    let (outline, mark) = glyph_inks(kind, selection_ink, Theme::of(cx));
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            paint_kind_glyph(kind, bounds, size::HAIRLINE, outline, mark, window)
-        },
-    )
-    .size(size::ICON)
-    .flex_none()
+/// (subtitles), a frame (images), nothing (others). `selection_ink` is
+/// `None` on an unselected row, else the row's `on_selection` or
+/// `on_selection_inactive`.
+pub fn kind_glyph(kind: Glyph, selection_ink: Option<Hsla>, cx: &App) -> impl IntoElement {
+    glyph_canvas(kind, selection_ink, size::ICON, size::HAIRLINE, cx)
 }
 
 /// [`kind_glyph`] at the inspector header's size (`size::ICON_HEADER`),
@@ -2006,14 +1950,22 @@ pub fn kind_glyph_in(kind: Glyph, selection_ink: Option<Hsla>, cx: &App) -> impl
 /// system's icon would be a different image on every OS and a pale one in
 /// light (F4-1). Files keep their own system icon there.
 pub fn kind_glyph_large(kind: Glyph, cx: &App) -> impl IntoElement {
-    let (outline, mark) = glyph_inks(kind, None, Theme::of(cx));
+    glyph_canvas(kind, None, size::ICON_HEADER, size::CHART_STROKE, cx)
+}
+
+fn glyph_canvas(
+    kind: Glyph,
+    selection_ink: Option<Hsla>,
+    side: Pixels,
+    weight: Pixels,
+    cx: &App,
+) -> impl IntoElement {
+    let (outline, mark) = glyph_inks(kind, selection_ink, Theme::of(cx));
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
-            paint_kind_glyph(kind, bounds, size::CHART_STROKE, outline, mark, window)
-        },
+        move |bounds, _, window, _| paint_kind_glyph(kind, bounds, weight, outline, mark, window),
     )
-    .size(size::ICON_HEADER)
+    .size(side)
     .flex_none()
 }
 
@@ -2149,6 +2101,11 @@ fn paint_kind_glyph(
 /// no footer band; its buttons sit under the status line. Use it for a
 /// result or a question.
 ///
+/// A [`Sheet::fill`] sheet is for looking at something (the preview): it
+/// fills the window less the gutter, up to `SHEET_FILL_MAX` wide, its body
+/// takes the height and scrolls itself, and focus stays on the owner's
+/// handle when it opens, so the owner's keys work at once.
+///
 /// Keyboard: Escape calls `on_dismiss`. Tab and Shift-Tab move between the
 /// sheet's controls and never leave it. Focus starts on the sheet's first
 /// control: pass the owner's handle to [`Sheet::focus`] and focus it when
@@ -2179,6 +2136,7 @@ pub struct Sheet {
     accessory_stops: usize,
     body: Option<AnyElement>,
     bleed: bool,
+    fill: bool,
     note: Option<AnyElement>,
     buttons: Vec<AnyElement>,
     focus: Option<FocusHandle>,
@@ -2196,6 +2154,7 @@ impl Sheet {
             accessory_stops: 0,
             body: None,
             bleed: false,
+            fill: false,
             note: None,
             buttons: Vec::new(),
             focus: None,
@@ -2237,6 +2196,13 @@ impl Sheet {
         self
     }
 
+    /// Fills the window: see [`Sheet`]. Implies [`Sheet::bleed`].
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self.bleed = true;
+        self
+    }
+
     /// Text or a consequence at the footer's leading edge.
     pub fn note(mut self, note: impl IntoElement) -> Self {
         self.note = Some(note.into_any_element());
@@ -2270,13 +2236,19 @@ impl RenderOnce for Sheet {
         let t = Theme::of(cx).clone();
         let viewport = window.viewport_size();
         let gutter = size::SHEET_GUTTER;
-        let compact = self.body.is_none();
-        let preferred = match compact {
-            true => size::SHEET_WIDTH_COMPACT,
-            false => size::SHEET_WIDTH,
+        let (compact, fill) = (self.body.is_none(), self.fill);
+        let width = match (fill, compact) {
+            (true, _) => size::SHEET_FILL_MAX,
+            (false, true) => size::SHEET_WIDTH_COMPACT,
+            (false, false) => size::SHEET_WIDTH,
+        }
+        .min(viewport.width - gutter * 2.);
+        let room = viewport.height - gutter * 2.;
+        let height = if fill {
+            room
+        } else {
+            size::SHEET_MAX_HEIGHT.min(room)
         };
-        let width = preferred.min(viewport.width - gutter * 2.);
-        let height = size::SHEET_MAX_HEIGHT.min(viewport.height - gutter * 2.);
         let margin = size::SHEET_PADDING;
         let (dismiss, confirm) = (self.on_dismiss, self.on_confirm);
         let own_focus = self.focus.clone();
@@ -2285,6 +2257,7 @@ impl RenderOnce for Sheet {
         // is gone: move focus to the first control once this frame is
         // drawn, so its tab stops are known.
         if let Some(handle) = &self.focus
+            && !fill
             && (handle.is_focused(window) || !handle.contains_focused(window, cx))
         {
             let handle = handle.clone();
@@ -2338,7 +2311,10 @@ impl RenderOnce for Sheet {
                     .flex()
                     .flex_col()
                     .w(width)
-                    .max_h(height)
+                    .map(|this| match fill {
+                        true => this.h(height),
+                        false => this.max_h(height),
+                    })
                     .overflow_hidden()
                     .bg(t.surface_overlay)
                     .border_1()
@@ -2385,9 +2361,11 @@ impl RenderOnce for Sheet {
                                 .id("sheet-body")
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
+                                .when(!fill, |this| {
+                                    this.overflow_y_scroll().pb(size::PANE_PADDING)
+                                })
+                                .when(fill, |this| this.flex().flex_col())
                                 .when(!self.bleed, |this| this.px(margin))
-                                .pb(size::PANE_PADDING)
                                 .child(body),
                         )
                     })

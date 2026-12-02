@@ -1,7 +1,7 @@
 //! Connected Android devices, the items waiting to be pasted, and the copies
 //! and moves in progress. Views observe this entity and repaint.
 
-use crate::platform;
+use crate::browser::folder_name;
 use crate::theme::{self, Theme, motion, size, text};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, SharedString, Task, Window, div};
@@ -36,14 +36,11 @@ impl Dragged {
             (true, true) => first.components().nth(2) == dest.components().nth(2),
             (false, false) => {
                 let disk = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
-                disk(first).is_some() && disk(first) == disk(dest)
+                disk(first).is_some_and(|first| disk(dest) == Some(first))
             }
             _ => false,
         };
-        match same_place {
-            true => Mode::Move,
-            false => Mode::Copy,
-        }
+        if same_place { Mode::Move } else { Mode::Copy }
     }
 }
 
@@ -52,7 +49,7 @@ impl Render for Dragged {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         let label = match self.0.as_slice() {
-            [only] => name(only),
+            [only] => folder_name(only),
             many => format!("{} items", many.len()),
         };
         div()
@@ -322,15 +319,17 @@ impl Devices {
     /// and failures stay until they are dismissed.
     pub fn set_details_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.details_open = open;
-        if !open {
-            self.prune();
-        }
+        self.prune();
         cx.notify();
     }
 
     /// Lets go of outcomes no longer shown, keeping the latest as the
-    /// receipt Show Transfers reopens.
+    /// receipt Show Transfers reopens. Nothing goes while the popover is
+    /// open.
     fn prune(&mut self) {
+        if self.details_open {
+            return;
+        }
         let last = self.finished.last().map(|f| f.id);
         self.finished
             .retain(|f| f.current() || (Some(f.id) == last && !f.dismissed));
@@ -346,9 +345,7 @@ impl Devices {
         if self.transfers.is_empty() && self.finished().next().is_none() {
             self.details_open = false;
         }
-        if !self.details_open {
-            self.prune();
-        }
+        self.prune();
         cx.notify();
     }
 
@@ -367,7 +364,7 @@ impl Devices {
         self.next_id += 1;
         let progress = Arc::new(Progress::default());
         let count = sources.len();
-        let place = name(&dest);
+        let place = folder_name(&dest);
         // The file names are in the popover; this stays short.
         let action = format!(
             "{} {}",
@@ -459,9 +456,7 @@ impl Devices {
                 format!("{past} {} to {place}", format::count(count, "item")),
             )
         };
-        if !self.details_open {
-            self.prune();
-        }
+        self.prune();
         self.finished.push(Finished {
             id,
             ending,
@@ -475,9 +470,7 @@ impl Devices {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(motion::NOTICE).await;
                 this.update(cx, |this, cx| {
-                    if !this.details_open {
-                        this.prune();
-                    }
+                    this.prune();
                     cx.notify();
                 })
                 .ok();
@@ -511,13 +504,6 @@ impl Devices {
 
 /// How often running transfers are redrawn.
 const TICK: Duration = Duration::from_millis(100);
-
-/// What a folder is called; the root of the disk has a name of its own.
-fn name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| platform::root_name().into())
-}
 
 #[cfg(test)]
 mod tests {

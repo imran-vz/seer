@@ -7,7 +7,10 @@ mod devices;
 mod inspector;
 mod library;
 mod native;
+mod pictures;
 mod platform;
+mod player;
+mod preview;
 mod state;
 mod theme;
 mod ui;
@@ -146,6 +149,16 @@ fn bind_keys(cx: &mut App) {
     bind!(C::SelectAll, SelectAll, list);
     bind!(C::ClearSelection, ClearSelection, list);
     bind!(C::OpenSelection, OpenSelection, list);
+    bind!(C::QuickLook, QuickLook, list);
+    // The preview takes its own keys; the list's arrows move through the
+    // files under it.
+    let preview = Some("Preview");
+    bind!(C::QuickLook, QuickLook, preview);
+    bind!(C::OpenSelection, OpenSelection, preview);
+    bind!(C::MoveUp, MoveUp, preview);
+    bind!(C::MoveDown, MoveDown, preview);
+    bind!(C::MoveToFirst, MoveToFirst, preview);
+    bind!(C::MoveToLast, MoveToLast, preview);
     bind!(C::MoveToTrash, MoveToTrash, list);
     bind!(C::Rename, Rename, list);
     bind!(C::NewFolder, NewFolder, list);

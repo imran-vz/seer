@@ -152,39 +152,6 @@ pub fn codec(name: &str) -> String {
     known.to_owned()
 }
 
-/// Display name for a container, from FFmpeg's demuxer name and its
-/// description: "FLAC", not "raw FLAC"; "Matroska / WebM", not
-/// "matroska,webm". Falls back to the description without FFmpeg's
-/// "raw " prefix and parenthetical.
-pub fn container(name: &str, description: &str) -> String {
-    let known = match name {
-        "flac" => "FLAC",
-        "mp3" => "MP3",
-        "aac" => "AAC",
-        "ac3" => "AC-3",
-        "eac3" => "E-AC-3",
-        "wav" => "WAV",
-        "avi" => "AVI",
-        "ogg" => "Ogg",
-        "matroska,webm" => "Matroska / WebM",
-        "mpegts" => "MPEG-TS",
-        "asf" => "ASF",
-        "flv" => "FLV",
-        _ => {
-            let text = description.strip_prefix("raw ").unwrap_or(description);
-            let text = match text.find(" (") {
-                Some(at) => &text[..at],
-                None => text,
-            };
-            return match text.trim() {
-                "" => name.split(',').next().unwrap_or(name).to_uppercase(),
-                text => text.to_owned(),
-            };
-        }
-    };
-    known.to_owned()
-}
-
 /// English name for an ISO 639 language code, or the code itself.
 pub fn language(code: &str) -> String {
     let name = match code.to_ascii_lowercase().as_str() {
@@ -347,22 +314,6 @@ mod tests {
         assert_eq!(codec("cook"), "COOK");
         assert_eq!(channels(6), "5.1");
         assert_eq!(channels(3), "3 ch");
-    }
-
-    #[test]
-    fn containers() {
-        assert_eq!(container("flac", "raw FLAC"), "FLAC");
-        assert_eq!(
-            container("matroska,webm", "Matroska / WebM"),
-            "Matroska / WebM"
-        );
-        assert_eq!(
-            container("mov,mp4,m4a,3gp,3g2,mj2", "QuickTime / MOV"),
-            "QuickTime / MOV"
-        );
-        assert_eq!(container("dts", "raw DTS"), "DTS");
-        assert_eq!(container("wv", "WavPack (lossless audio)"), "WavPack");
-        assert_eq!(container("xyz", ""), "XYZ");
     }
 
     #[test]

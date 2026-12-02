@@ -4,8 +4,14 @@
 //! Nothing is ever overwritten. An item whose name is taken at the
 //! destination arrives as "name 2". A move removes each original only after
 //! its copy is complete.
+//!
+//! On the Mac, a move within one disk is a rename and a copy within one APFS
+//! disk is a clone, of a whole folder at once where it can be. Anything else
+//! is read and written, several small files at a time, since for them the
+//! system calls cost more than the data.
 
-use crate::mtp::{self, Place};
+use crate::bitrate::Cancelled;
+use crate::mtp::{self, Place, lock};
 use anyhow::{Context as _, anyhow, bail};
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -15,13 +21,19 @@ use std::io::{Read as _, Write as _};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// Bytes read from disk per write to a device. Large enough that the USB
 /// link, not the reads, sets the pace.
 const UPLOAD_CHUNK: usize = 1 << 20;
-/// Bytes per read when copying between disks on the Mac.
+/// How many files are copied at once on the Mac.
+const WORKERS: usize = 6;
+/// Files this big or bigger are copied one at a time, so a spinning disk
+/// isn't made to seek between them.
+const BIG_FILE: u64 = 8 << 20;
+/// Bytes per read when copying between disks on the Mac. Large reads matter
+/// most for data that is not already in memory.
 const COPY_CHUNK: usize = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +59,8 @@ struct State {
     items: Vec<ItemStatus>,
     active: Option<usize>,
     /// The file in hand, which is inside the active item when that is a folder.
+    /// When several are in hand, the one begun last.
     file: String,
-    file_size: u64,
-    file_done: u64,
 }
 
 /// How far one of the items asked for has got.
@@ -81,9 +92,6 @@ pub struct ItemStatus {
 pub struct Detail {
     /// The file being copied or moved. Empty before the first one starts.
     pub name: String,
-    pub file_done: u64,
-    /// Zero when no data is read, as when a device moves its own file.
-    pub file_size: u64,
     pub files_done: u64,
     pub files_total: u64,
     pub bytes_done: u64,
@@ -122,8 +130,6 @@ impl Progress {
         let state = self.state();
         Detail {
             name: state.file.clone(),
-            file_size: state.file_size,
-            file_done: state.file_done.min(state.file_size),
             files_done: self.files_done.load(Ordering::Relaxed),
             files_total: self.files_total.load(Ordering::Relaxed),
             bytes_done: self.bytes_done.load(Ordering::Relaxed),
@@ -147,7 +153,7 @@ impl Progress {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.state)
     }
 
     fn list(&self, sources: &[PathBuf]) {
@@ -189,7 +195,6 @@ impl Progress {
     fn add(&self, amount: u64) {
         self.bytes_done.fetch_add(amount, Ordering::Relaxed);
         let mut state = self.state();
-        state.file_done += amount;
         if let Some(active) = state.active
             && let Some(item) = state.items.get_mut(active)
         {
@@ -197,15 +202,12 @@ impl Progress {
         }
     }
 
-    fn begin_file(&self, name: &str, size: u64) {
-        let mut state = self.state();
-        state.file = name.to_owned();
-        state.file_size = size;
-        state.file_done = 0;
+    fn begin_file(&self, name: &str) {
+        self.state().file = name.to_owned();
     }
 
-    fn end_file(&self) {
-        self.files_done.fetch_add(1, Ordering::Relaxed);
+    fn end_files(&self, count: u64) {
+        self.files_done.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -218,16 +220,14 @@ pub struct Outcome {
     pub cancelled: bool,
 }
 
-#[derive(Debug)]
-struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Cancelled.")
+impl Outcome {
+    /// Records that the item at `index` did not arrive, and why.
+    fn fail(&mut self, progress: &Progress, index: usize, name: String, e: &anyhow::Error) {
+        let reason = reason(e);
+        progress.stage(index, Stage::Failed(reason.clone()));
+        self.failed.push((name, reason));
     }
 }
-
-impl std::error::Error for Cancelled {}
 
 /// A file or folder to transfer, with everything inside it.
 struct Item {
@@ -239,6 +239,9 @@ struct Item {
     modified: Option<SystemTime>,
     /// `Some` for folders.
     children: Option<Vec<Item>>,
+    /// True when a folder holds a link. A copy follows links, and a clone of
+    /// the whole folder would keep them as links instead.
+    linked: bool,
 }
 
 impl Item {
@@ -272,10 +275,8 @@ pub fn run(sources: &[PathBuf], dest: &Path, mode: Mode, progress: &Progress) ->
     let mut destination = match Destination::open(dest) {
         Ok(destination) => destination,
         Err(e) => {
-            let reason = reason(&e);
             for (index, source) in sources.iter().enumerate() {
-                progress.stage(index, Stage::Failed(reason.clone()));
-                outcome.failed.push((mtp::name_of(source), reason.clone()));
+                outcome.fail(progress, index, mtp::name_of(source), &e);
             }
             return outcome;
         }
@@ -296,11 +297,7 @@ pub fn run(sources: &[PathBuf], dest: &Path, mode: Mode, progress: &Progress) ->
             }
             // Already where it is being moved to.
             Ok(None) => progress.stage(index, Stage::Skipped),
-            Err(e) => {
-                let reason = reason(&e);
-                progress.stage(index, Stage::Failed(reason.clone()));
-                outcome.failed.push((mtp::name_of(source), reason));
-            }
+            Err(e) => outcome.fail(progress, index, mtp::name_of(source), &e),
         }
     }
 
@@ -321,11 +318,7 @@ pub fn run(sources: &[PathBuf], dest: &Path, mode: Mode, progress: &Progress) ->
                 outcome.cancelled = true;
                 break;
             }
-            Err(e) => {
-                let reason = reason(&e);
-                progress.stage(index, Stage::Failed(reason.clone()));
-                outcome.failed.push((name, reason));
-            }
+            Err(e) => outcome.fail(progress, index, name, &e),
         }
     }
     outcome
@@ -504,7 +497,7 @@ impl Plan {
                     bail!("An item with that name is already there.");
                 }
                 let handle = source.handle.context("A storage can’t be copied.")?;
-                progress.begin_file(&name, 0);
+                progress.begin_file(&name);
                 let parent = to.handle.unwrap_or(ObjectHandle::ROOT);
                 let storage = Some(to.storage.id());
                 match mode {
@@ -520,17 +513,17 @@ impl Plan {
                     }
                 }
                 destination.names.insert(name.to_lowercase());
-                progress.end_file();
+                progress.end_files(1);
                 Ok(())
             }
             Plan::Rename { source } => {
                 let is_dir = source.is_dir();
                 let name = destination.claim(&mtp::name_of(&source), is_dir);
                 let target = destination.path.join(&name);
-                progress.begin_file(&name, 0);
+                progress.begin_file(&name);
                 match std::fs::rename(&source, &target) {
                     Ok(()) => {
-                        progress.end_file();
+                        progress.end_files(1);
                         Ok(())
                     }
                     // Another disk after all: copy across, then remove the
@@ -548,13 +541,31 @@ impl Plan {
 }
 
 fn local_item(path: &Path) -> anyhow::Result<Item> {
+    local_tree(path, &mut Vec::new())
+}
+
+/// `above` holds the folders between the item and `path`, by disk and
+/// inode, so a link back to one of them is refused rather than followed
+/// for ever.
+fn local_tree(path: &Path, above: &mut Vec<(u64, u64)>) -> anyhow::Result<Item> {
+    use std::os::unix::fs::MetadataExt as _;
     // Follows links, so a linked folder is copied as a folder.
     let meta = std::fs::metadata(path)?;
+    let mut linked = false;
     let children = if meta.is_dir() {
+        let id = (meta.dev(), meta.ino());
+        if above.contains(&id) {
+            anyhow::bail!("“{}” links to a folder it is inside.", mtp::name_of(path));
+        }
+        above.push(id);
         let mut children = Vec::new();
         for child in std::fs::read_dir(path)? {
-            children.push(local_item(&child?.path())?);
+            let child = child?;
+            let item = local_tree(&child.path(), above)?;
+            linked |= item.linked || child.file_type()?.is_symlink();
+            children.push(item);
         }
+        above.pop();
         Some(children)
     } else {
         None
@@ -566,6 +577,7 @@ fn local_item(path: &Path) -> anyhow::Result<Item> {
         size: meta.len(),
         modified: meta.modified().ok(),
         children,
+        linked,
     })
 }
 
@@ -584,14 +596,10 @@ fn device_tree(
     let children = if entry.is_dir() {
         let objects =
             block_on(place.storage.list_objects(Some(handle))).map_err(|e| place.fail(e))?;
-        let mut children = Vec::new();
-        for object in objects {
-            children.push(device_tree(
-                place,
-                mtp::entry(&entry.path, &object),
-                object.handle,
-            )?);
-        }
+        let children = objects
+            .iter()
+            .map(|object| device_tree(place, mtp::entry(&entry.path, object), object.handle))
+            .collect::<anyhow::Result<_>>()?;
         Some(children)
     } else {
         None
@@ -603,6 +611,7 @@ fn device_tree(
         size: entry.size,
         modified: entry.modified,
         children,
+        linked: false,
     })
 }
 
@@ -620,13 +629,14 @@ fn transfer(
     if progress.cancelled() {
         return Err(Cancelled.into());
     }
+    if let (None, Target::Local(dir)) = (source, target) {
+        copy_local(item, &dir.join(name), mode, progress)?;
+        return Ok(None);
+    }
     let Some(children) = &item.children else {
-        progress.begin_file(&item.name, item.size);
+        progress.begin_file(&item.name);
         let made = match (source, target) {
-            (None, Target::Local(dir)) => {
-                copy_local(item, &dir.join(name), progress)?;
-                None
-            }
+            (None, Target::Local(_)) => unreachable!("copied by copy_local"),
             (Some(from), Target::Local(dir)) => {
                 download(from, item, &dir.join(name), progress)?;
                 None
@@ -639,25 +649,21 @@ fn transfer(
         if mode == Mode::Move {
             remove(item, source)?;
         }
-        progress.end_file();
+        progress.end_files(1);
         return Ok(made);
     };
 
-    let (inside, made) = match target {
+    let inside;
+    let (target, made) = match target {
         Target::Local(dir) => {
-            let path = dir.join(name);
-            std::fs::create_dir(&path)?;
-            (Some(path), None)
+            inside = dir.join(name);
+            std::fs::create_dir(&inside)?;
+            (Target::Local(&inside), None)
         }
         Target::Device(storage, parent) => {
             let handle = block_on(storage.create_folder(parent, name)).map_err(mtp::explain)?;
-            (None, Some(handle))
+            (Target::Device(storage, Some(handle)), Some(handle))
         }
-    };
-    let target = match (&inside, target) {
-        (Some(path), _) => Target::Local(path),
-        (None, Target::Device(storage, _)) => Target::Device(storage, made),
-        (None, Target::Local(_)) => unreachable!("a local folder has a path"),
     };
     for child in children {
         transfer(child, source, target, &child.name, mode, progress)
@@ -720,21 +726,157 @@ fn partial_path(to: &Path) -> PathBuf {
     to.with_file_name(format!(".{}.seer-partial", mtp::name_of(to)))
 }
 
-/// Copies a file on the Mac. On one APFS disk that is an instant clone;
-/// anywhere else the data is streamed, so it can be followed and stopped.
-fn copy_local(item: &Item, to: &Path, progress: &Progress) -> anyhow::Result<()> {
-    if clone_file(&item.path, to) {
-        progress.add(item.size);
+/// Copies or moves a file or folder on the Mac to `to`.
+fn copy_local(item: &Item, to: &Path, mode: Mode, progress: &Progress) -> anyhow::Result<()> {
+    let folder = item.children.is_some() && !item.linked;
+    if mode == Mode::Copy && folder && clone_folder(&item.path, to) {
+        progress.begin_file(&item.name);
+        progress.add(item.bytes());
+        progress.end_files(item.files());
         return Ok(());
     }
-    stream_local(&item.path, to, progress)
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    list_local(item, to.to_owned(), Vec::new(), &mut folders, &mut files);
+    // Folders first, so every file has somewhere to land.
+    for (_, to, trail) in &folders {
+        std::fs::create_dir(to).map_err(|e| inside(e.into(), trail))?;
+    }
+    let next = AtomicUsize::new(0);
+    let copied = AtomicUsize::new(0);
+    let failed = Mutex::new(None);
+    let big = Mutex::new(());
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(files.len()) {
+            scope.spawn(|| {
+                while let Some((file, to, trail)) = files.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    if progress.cancelled() || lock(&failed).is_some() {
+                        break;
+                    }
+                    let _turn = (file.size >= BIG_FILE).then(|| lock(&big));
+                    progress.begin_file(&file.name);
+                    let result = copy_file(&file.path, file.size, to, progress).and_then(|()| {
+                        if mode == Mode::Move {
+                            std::fs::remove_file(&file.path)?;
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Ok(()) => {
+                            progress.end_files(1);
+                            copied.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            lock(&failed).get_or_insert(inside(e, trail));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = lock(&failed).take() {
+        return Err(e);
+    }
+    if copied.into_inner() < files.len() {
+        return Err(Cancelled.into());
+    }
+    if mode == Mode::Move {
+        // Innermost first, each empty by now.
+        for (folder, _, trail) in folders.iter().rev() {
+            std::fs::remove_dir(&folder.path).map_err(|e| inside(e.into(), trail))?;
+        }
+    }
+    Ok(())
 }
 
-/// Reads one file and writes another, reporting as it goes.
-fn stream_local(from: &Path, to: &Path, progress: &Progress) -> anyhow::Result<()> {
+/// Something inside an item being copied on the Mac, where it goes, and the
+/// names from the item down to it, for saying which one failed.
+type Placed<'a> = (&'a Item, PathBuf, Vec<&'a str>);
+
+/// Lists the folders to make, each ahead of what is in it, and the files.
+fn list_local<'a>(
+    item: &'a Item,
+    to: PathBuf,
+    trail: Vec<&'a str>,
+    folders: &mut Vec<Placed<'a>>,
+    files: &mut Vec<Placed<'a>>,
+) {
+    let Some(children) = &item.children else {
+        files.push((item, to, trail));
+        return;
+    };
+    folders.push((item, to.clone(), trail.clone()));
+    for child in children {
+        let mut inner = trail.clone();
+        inner.push(&child.name);
+        list_local(child, to.join(&child.name), inner, folders, files);
+    }
+}
+
+/// Names the file or folder that failed ahead of the reason, as “a”: “b”.
+fn inside(error: anyhow::Error, trail: &[&str]) -> anyhow::Error {
+    trail
+        .iter()
+        .rev()
+        .fold(error, |error, name| error.context(format!("“{name}”")))
+}
+
+/// Clones a whole folder in one call, which on one APFS disk takes about as
+/// long as cloning one file does. Straight to its name, since a locked
+/// folder can't be renamed; whatever a failed clone made there is removed.
+/// False when it can't, as across disks.
+fn clone_folder(from: &Path, to: &Path) -> bool {
+    match clone(from, to) {
+        Ok(()) => true,
+        // Not this copy's to remove.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => {
+            std::fs::remove_dir_all(to).ok();
+            false
+        }
+    }
+}
+
+/// Copies one file on the Mac: a clone on one APFS disk, otherwise the data.
+fn copy_file(from: &Path, size: u64, to: &Path, progress: &Progress) -> anyhow::Result<()> {
+    if clone(from, to).is_ok() {
+        progress.add(size);
+        return Ok(());
+    }
+    copy_data(from, to, progress)
+}
+
+/// Asks the file system for a copy that shares the original's blocks, with
+/// its dates, permissions and attributes. Fails across disks or on a disk
+/// that is not APFS.
+fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (path(from)?, path(to)?);
+        // SAFETY: both are valid NUL-terminated paths that outlive the call.
+        match unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (from, to);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Reads one file and writes another, reporting as it goes. The data goes
+/// to a hidden partial file, so an interrupted copy never looks complete.
+/// Plain reads and writes keep up with copyfile(3) and, on data not already
+/// in memory, outpace it, as its reads are small.
+fn copy_data(from: &Path, to: &Path, progress: &Progress) -> anyhow::Result<()> {
     let partial = partial_path(to);
-    let result = (|| -> anyhow::Result<()> {
-        let mut source = std::fs::File::open(from)?;
+    let mut source = std::fs::File::open(from)?;
+    let result = (|| -> anyhow::Result<std::fs::File> {
         let mut file = std::fs::File::create(&partial)?;
         let mut chunk = vec![0u8; COPY_CHUNK];
         loop {
@@ -748,12 +890,15 @@ fn stream_local(from: &Path, to: &Path, progress: &Progress) -> anyhow::Result<(
                 return Err(Cancelled.into());
             }
         }
-        drop(file);
-        copy_attributes(from, &partial);
-        Ok(())
+        copy_attributes(&source, &file, Attributes::Extended);
+        std::fs::rename(&partial, to)?;
+        Ok(file)
     })();
     match result {
-        Ok(()) => Ok(std::fs::rename(&partial, to)?),
+        Ok(file) => {
+            copy_attributes(&source, &file, Attributes::Rest);
+            Ok(())
+        }
         Err(e) => {
             std::fs::remove_file(&partial).ok();
             Err(e)
@@ -761,52 +906,43 @@ fn stream_local(from: &Path, to: &Path, progress: &Progress) -> anyhow::Result<(
     }
 }
 
-/// Asks the file system for a copy that shares the original's blocks.
-/// False when it can't, as across disks or on a disk that is not APFS.
-fn clone_file(from: &Path, to: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
-        let (Ok(from), Ok(to)) = (path(from), path(to)) else {
-            return false;
-        };
-        // SAFETY: both are valid NUL-terminated paths that outlive the call.
-        unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) == 0 }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (from, to);
-        false
-    }
+/// Which of a file's attributes to carry over to its copy.
+#[derive(Clone, Copy)]
+enum Attributes {
+    /// Tags and other extended attributes.
+    Extended,
+    /// Dates, permissions, flags and the access list. These wait until the
+    /// copy has its name, as a locked file can't be renamed.
+    Rest,
 }
 
-/// Carries dates, permissions, tags and other attributes over to a copy.
-/// Best effort: a disk that can't hold some of them keeps the rest.
-fn copy_attributes(from: &Path, to: &Path) {
+/// Carries attributes over from one open file to another. Best effort: a
+/// disk that can't hold some of them keeps the rest.
+fn copy_attributes(from: &std::fs::File, to: &std::fs::File, which: Attributes) {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt as _;
-        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
-        if let (Ok(from), Ok(to)) = (path(from), path(to)) {
-            // SAFETY: both are valid NUL-terminated paths that outlive the
-            // call, and a null state is allowed.
-            unsafe {
-                libc::copyfile(
-                    from.as_ptr(),
-                    to.as_ptr(),
-                    std::ptr::null_mut(),
-                    libc::COPYFILE_METADATA,
-                );
-            }
+        use std::os::fd::AsRawFd as _;
+        let flags = match which {
+            Attributes::Extended => libc::COPYFILE_XATTR,
+            Attributes::Rest => libc::COPYFILE_SECURITY,
+        };
+        // SAFETY: both descriptors are open for the call, and a null state
+        // is allowed.
+        unsafe {
+            libc::fcopyfile(
+                from.as_raw_fd(),
+                to.as_raw_fd(),
+                std::ptr::null_mut(),
+                flags,
+            );
         }
     }
-    if let Ok(meta) = std::fs::metadata(from) {
-        let file = std::fs::File::options().write(true).open(to);
-        if let (Ok(file), Ok(modified)) = (file, meta.modified()) {
-            file.set_modified(modified).ok();
+    #[cfg(not(target_os = "macos"))]
+    if let (Attributes::Rest, Ok(meta)) = (which, from.metadata()) {
+        to.set_permissions(meta.permissions()).ok();
+        if let Ok(modified) = meta.modified() {
+            to.set_modified(modified).ok();
         }
-        std::fs::set_permissions(to, meta.permissions()).ok();
     }
 }
 
@@ -923,6 +1059,11 @@ mod tests {
         assert_eq!(outcome.done, done);
     }
 
+    /// Runs a transfer nobody watches, and checks that `done` items arrived.
+    fn arrives(sources: &[PathBuf], dest: &Path, mode: Mode, done: usize) {
+        ok(&run(sources, dest, mode, &Progress::default()), done);
+    }
+
     #[test]
     fn copies_to_the_device_and_back() {
         let phone = Phone::new("RoundTrip");
@@ -940,10 +1081,7 @@ mod tests {
         assert_eq!(progress.fraction(), 1.);
         let detail = progress.detail();
         assert_eq!((detail.files_done, detail.files_total), (3, 3));
-        assert_eq!(
-            (detail.name.as_str(), detail.file_done, detail.file_size),
-            ("note.txt", 5, 5)
-        );
+        assert_eq!(detail.name, "note.txt");
         assert_eq!((detail.items, detail.active), (2, None));
         assert_eq!(detail.bytes_done, detail.bytes_total);
         // Every item asked for is reported, not just the one in hand.
@@ -972,23 +1110,12 @@ mod tests {
         let back = tempfile::tempdir().unwrap();
         // Sent to the device itself, a file lands in its only storage.
         let device = phone.top.parent().unwrap();
-        ok(
-            &run(
-                &[album.join("cover.jpg")],
-                device,
-                Mode::Copy,
-                &Progress::default(),
-            ),
-            1,
-        );
+        arrives(&[album.join("cover.jpg")], device, Mode::Copy, 1);
         assert!(on_phone.join("cover.jpg").exists());
         std::fs::remove_file(on_phone.join("cover.jpg")).unwrap();
 
         let sources = [phone.top.join("Album"), phone.top.join("note.txt")];
-        ok(
-            &run(&sources, back.path(), Mode::Copy, &Progress::default()),
-            2,
-        );
+        arrives(&sources, back.path(), Mode::Copy, 2);
         assert_eq!(
             std::fs::read(back.path().join("Album/Disc 1/song.flac")).unwrap(),
             song
@@ -1012,10 +1139,7 @@ mod tests {
         std::fs::write(mac.path().join("Clips/a.mp4"), b"aaaa").unwrap();
 
         let sources = [mac.path().join("Clips")];
-        ok(
-            &run(&sources, &phone.top, Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&sources, &phone.top, Mode::Move, 1);
         assert!(names(mac.path()).is_empty());
         assert_eq!(
             std::fs::read(phone.dir.path().join("Clips/a.mp4")).unwrap(),
@@ -1023,10 +1147,7 @@ mod tests {
         );
 
         let sources = [phone.top.join("Clips")];
-        ok(
-            &run(&sources, mac.path(), Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&sources, mac.path(), Mode::Move, 1);
         assert_eq!(
             std::fs::read(mac.path().join("Clips/a.mp4")).unwrap(),
             b"aaaa"
@@ -1041,15 +1162,7 @@ mod tests {
         std::fs::write(mac.path().join("a.txt"), b"new").unwrap();
         std::fs::write(phone.dir.path().join("A.txt"), b"old").unwrap();
 
-        ok(
-            &run(
-                &[mac.path().join("a.txt")],
-                &phone.top,
-                Mode::Copy,
-                &Progress::default(),
-            ),
-            1,
-        );
+        arrives(&[mac.path().join("a.txt")], &phone.top, Mode::Copy, 1);
         assert_eq!(
             std::fs::read(phone.dir.path().join("A.txt")).unwrap(),
             b"old"
@@ -1059,15 +1172,7 @@ mod tests {
             b"new"
         );
 
-        ok(
-            &run(
-                &[phone.top.join("A.txt")],
-                mac.path(),
-                Mode::Copy,
-                &Progress::default(),
-            ),
-            1,
-        );
+        arrives(&[phone.top.join("A.txt")], mac.path(), Mode::Copy, 1);
         assert_eq!(std::fs::read(mac.path().join("a.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(mac.path().join("A 2.txt")).unwrap(), b"old");
     }
@@ -1081,15 +1186,7 @@ mod tests {
 
         let film = phone.top.join("Download/film.mkv");
         let movies = phone.top.join("Movies");
-        ok(
-            &run(
-                std::slice::from_ref(&film),
-                &movies,
-                Mode::Copy,
-                &Progress::default(),
-            ),
-            1,
-        );
+        arrives(std::slice::from_ref(&film), &movies, Mode::Copy, 1);
         assert!(phone.dir.path().join("Download/film.mkv").exists());
         assert_eq!(
             std::fs::read(phone.dir.path().join("Movies/film.mkv")).unwrap(),
@@ -1106,10 +1203,7 @@ mod tests {
         assert_eq!(again.failed.len(), 1);
         assert!(phone.dir.path().join("Download/film.mkv").exists());
 
-        ok(
-            &run(&[film], &phone.top, Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&[film], &phone.top, Mode::Move, 1);
         assert!(phone.dir.path().join("film.mkv").exists());
         assert!(!phone.dir.path().join("Download/film.mkv").exists());
     }
@@ -1122,14 +1216,8 @@ mod tests {
         std::fs::create_dir(&to).unwrap();
         std::fs::write(from.join("sub/x.bin"), b"x").unwrap();
 
-        ok(
-            &run(&[from.join("sub")], &to, Mode::Copy, &Progress::default()),
-            1,
-        );
-        ok(
-            &run(&[from.join("sub")], &to, Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&[from.join("sub")], &to, Mode::Copy, 1);
+        arrives(&[from.join("sub")], &to, Mode::Move, 1);
         assert_eq!(names(&to), ["sub", "sub 2"]);
         assert!(names(&from).is_empty());
 
@@ -1188,18 +1276,12 @@ mod tests {
         let rate = |start: std::time::Instant| SIZE as f64 / 1e6 / start.elapsed().as_secs_f64();
 
         let start = std::time::Instant::now();
-        ok(
-            &run(&[file], &download, Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&[file], &download, Mode::Move, 1);
         println!("to the device: {:.1} MB/s", rate(start));
 
         let on_device = download.join("seer-speed-test.bin");
         let start = std::time::Instant::now();
-        ok(
-            &run(&[on_device], mac.path(), Mode::Move, &Progress::default()),
-            1,
-        );
+        arrives(&[on_device], mac.path(), Mode::Move, 1);
         println!("from the device: {:.1} MB/s", rate(start));
 
         assert!(std::fs::read(mac.path().join("seer-speed-test.bin")).unwrap() == data);
@@ -1209,6 +1291,187 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "seer-speed-test.bin")
         );
+    }
+
+    /// Times copies and moves on the Mac against the system's own tools.
+    /// Makes about 2.6 GB of files, and a 4 GB HFS+ disk in memory as the
+    /// other disk, and removes both. A disk image kept in a file is no good
+    /// for this: its own writes to the startup disk swamp what is measured.
+    /// Run with
+    /// `cargo test -p seer-core --release -- --ignored --nocapture copy_speed`.
+    #[test]
+    #[ignore = "timing, and makes gigabytes of files"]
+    fn copy_speed() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        fn fill(path: &Path, size: usize, mut seed: u64) {
+            let mut data = vec![0u8; size];
+            for word in data.chunks_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                word.copy_from_slice(&seed.to_le_bytes()[..word.len()]);
+            }
+            std::fs::write(path, data).unwrap();
+        }
+        fn shell(program: &str, args: &[&Path]) {
+            let status = Command::new(program).args(args).status().unwrap();
+            assert!(status.success(), "{program} failed");
+        }
+        fn empty(dir: &Path) {
+            std::fs::remove_dir_all(dir).ok();
+            std::fs::create_dir_all(dir).unwrap();
+            shell("sync", &[]);
+        }
+        /// The best of three runs of each, taking turns, each into an empty
+        /// `dest`. Seer's result is checked, untimed.
+        fn race(
+            dest: &Path,
+            prepare: impl Fn(),
+            ours: impl Fn(),
+            check: impl Fn(),
+            theirs: impl Fn(),
+        ) -> (Duration, Duration) {
+            let time = |f: &dyn Fn(), check: &dyn Fn()| {
+                empty(dest);
+                prepare();
+                shell("sync", &[]);
+                let start = Instant::now();
+                f();
+                let took = start.elapsed();
+                check();
+                shell("sync", &[]);
+                took
+            };
+            (0..3)
+                .map(|_| (time(&ours, &check), time(&theirs, &|| {})))
+                .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+                .unwrap()
+        }
+        struct Disk(String, PathBuf);
+        impl Drop for Disk {
+            fn drop(&mut self) {
+                Command::new("umount").arg("-f").arg(&self.1).status().ok();
+                Command::new("diskutil")
+                    .args(["eject", "force", &self.0])
+                    .status()
+                    .ok();
+            }
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let fixtures = work.path().join("fixtures");
+        let (big, small, medium) = (
+            fixtures.join("big.mov"),
+            fixtures.join("small"),
+            fixtures.join("medium"),
+        );
+        std::fs::create_dir_all(&medium).unwrap();
+        fill(&big, 1536 << 20, 1);
+        for i in 0..5000 {
+            let dir = small.join(format!("{}/{}", i / 500, i / 50 % 10));
+            std::fs::create_dir_all(&dir).unwrap();
+            fill(&dir.join(format!("{i}.jpg")), 20 << 10, i + 2);
+        }
+        for i in 0..50 {
+            fill(&medium.join(format!("{i}.mov")), 20 << 20, i + 9000);
+        }
+
+        let attached = Command::new("hdiutil")
+            .args(["attach", "-nomount", "ram://8388608"])
+            .output()
+            .unwrap();
+        let device = String::from_utf8(attached.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert!(device.starts_with("/dev/disk"), "no disk in memory");
+        let mount = work.path().join("SeerBench");
+        std::fs::create_dir(&mount).unwrap();
+        let _disk = Disk(device.clone(), mount.clone());
+        shell(
+            "newfs_hfs",
+            &[Path::new("-v"), Path::new("SeerBench"), Path::new(&device)],
+        );
+        let mounted = Command::new("mount")
+            .args(["-t", "hfs", "-o", "nobrowse", &device])
+            .arg(&mount)
+            .status()
+            .unwrap();
+        assert!(mounted.success());
+        // Spotlight indexing it would be timed too.
+        std::fs::write(mount.join(".metadata_never_index"), b"").unwrap();
+
+        let here = work.path().join("here");
+        let there = mount.join("there");
+        let moving = work.path().join("moving");
+        let seer = |source: &Path, dest: &Path, mode: Mode| {
+            let progress = Progress::default();
+            ok(&run(&[source.to_owned()], dest, mode, &progress), 1);
+            assert_eq!(progress.fraction(), 1.);
+        };
+        println!("\n{:<14} {:<18} {:>8} {:>8}", "", "", "Seer", "system");
+        for (case, source) in [
+            ("1 × 1.5 GB", &big),
+            ("5000 × 20 KB", &small),
+            ("50 × 20 MB", &medium),
+        ] {
+            let name = source.file_name().unwrap();
+            let moved = moving.join(name);
+            let fresh = || {
+                empty(&moving);
+                shell("cp", &[Path::new("-cR"), source, &moving]);
+            };
+            let rows = [
+                (
+                    "copy, same disk",
+                    "cp -c",
+                    race(
+                        &here,
+                        || {},
+                        || seer(source, &here, Mode::Copy),
+                        || {},
+                        || shell("cp", &[Path::new("-cR"), source, &here]),
+                    ),
+                ),
+                (
+                    "copy, other disk",
+                    "ditto",
+                    race(
+                        &there,
+                        || {},
+                        || seer(source, &there, Mode::Copy),
+                        || match source.is_dir() {
+                            true => same_tree(source, &there.join(name)),
+                            false => assert_eq!(
+                                std::fs::metadata(source).unwrap().len(),
+                                std::fs::metadata(there.join(name)).unwrap().len()
+                            ),
+                        },
+                        || shell("ditto", &[source, &there.join(name)]),
+                    ),
+                ),
+                (
+                    "move, other disk",
+                    "mv",
+                    race(
+                        &there,
+                        fresh,
+                        || seer(&moved, &there, Mode::Move),
+                        || {},
+                        || shell("mv", &[&moved, &there]),
+                    ),
+                ),
+            ];
+            for (what, tool, (ours, theirs)) in rows {
+                println!(
+                    "{case:<14} {what:<18} {:>6}ms {:>6}ms  ({tool})",
+                    ours.as_millis(),
+                    theirs.as_millis()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1261,34 +1524,233 @@ mod tests {
         let file = std::fs::File::options().write(true).open(&source).unwrap();
         file.set_modified(then).unwrap();
         drop(file);
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let tag = |path: &Path| {
+            let path = c_path(path);
+            let mut value = [0u8; 16];
+            // SAFETY: valid paths and buffers that outlive each call.
+            unsafe {
+                libc::setxattr(
+                    c_path(&source).as_ptr(),
+                    c"com.example.seer".as_ptr(),
+                    b"kept".as_ptr().cast(),
+                    4,
+                    0,
+                    0,
+                );
+                let read = libc::getxattr(
+                    path.as_ptr(),
+                    c"com.example.seer".as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                );
+                value[..read.max(0) as usize].to_vec()
+            }
+        };
+        assert_eq!(tag(&source), b"kept");
 
         // A name that is taken stops a clone, as another disk would.
         let target = dir.path().join("copy.mkv");
         std::fs::write(&target, b"in the way").unwrap();
-        assert!(!clone_file(&source, &target));
+        assert!(clone(&source, &target).is_err());
         std::fs::remove_file(&target).unwrap();
 
-        // The streaming path is what runs across disks.
+        // Reading and writing is what runs across disks, and it carries
+        // everything over.
         let progress = Progress::default();
-        stream_local(&source, &target, &progress).unwrap();
+        copy_data(&source, &target, &progress).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), data);
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().modified().unwrap(),
-            then
-        );
+        let meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(meta.modified().unwrap(), then);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(tag(&target), b"kept");
         assert_eq!(progress.detail().bytes_done, data.len() as u64);
 
         // Stopped part-way, it leaves nothing behind.
         let stopped = Progress::default();
         stopped.cancel();
         let other = dir.path().join("other.mkv");
-        assert!(stream_local(&source, &other, &stopped).is_err());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let error = copy_data(&source, &other, &stopped).unwrap_err();
+        assert!(error.is::<Cancelled>());
+        let got = stopped.detail().bytes_done;
+        assert!(got > 0 && got < data.len() as u64, "stopped after {got}");
+        assert_eq!(names(dir.path()), ["copy.mkv", "film.mkv"]);
+
+        // A locked file is copied locked, which must wait until it has its
+        // name.
+        set_locked(&source, true);
+        let locked = dir.path().join("locked.mkv");
+        copy_data(&source, &locked, &Progress::default()).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), data);
+        assert!(is_locked(&locked));
+        assert_eq!(
+            std::fs::metadata(&locked).unwrap().modified().unwrap(),
+            then
+        );
+        set_locked(&locked, false);
+        set_locked(&source, false);
 
         // On one APFS disk the same copy is a clone.
-        let item = local_item(&source).unwrap();
         let cloned = dir.path().join("clone.mkv");
-        copy_local(&item, &cloned, &Progress::default()).unwrap();
+        let progress = Progress::default();
+        copy_file(&source, data.len() as u64, &cloned, &progress).unwrap();
         assert_eq!(std::fs::read(&cloned).unwrap(), data);
+        assert_eq!(progress.detail().bytes_done, data.len() as u64);
+    }
+
+    fn c_path(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    /// Locks or unlocks a file or folder, as Finder's Get Info does.
+    fn set_locked(path: &Path, on: bool) {
+        let flags = if on { libc::UF_IMMUTABLE } else { 0 };
+        // SAFETY: a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::chflags(c_path(path).as_ptr(), flags) }, 0);
+    }
+
+    fn is_locked(path: &Path) -> bool {
+        use std::os::macos::fs::MetadataExt as _;
+        std::fs::metadata(path).unwrap().st_flags() & libc::UF_IMMUTABLE != 0
+    }
+
+    /// A tree of small files in nested folders, with its file count.
+    fn tree(root: &Path) -> u64 {
+        for i in 0..300u32 {
+            let dir = root.join(format!("{}/{}", i / 100, i / 10 % 10));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{i}.jpg")),
+                i.to_le_bytes().repeat(i as usize),
+            )
+            .unwrap();
+        }
+        300
+    }
+
+    fn same_tree(a: &Path, b: &Path) {
+        assert_eq!(names(a), names(b));
+        for name in names(a) {
+            let (a, b) = (a.join(&name), b.join(&name));
+            match a.is_dir() {
+                true => same_tree(&a, &b),
+                false => assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()),
+            }
+        }
+    }
+
+    fn all_done(progress: &Progress, files: u64) {
+        let detail = progress.detail();
+        assert_eq!((detail.files_done, detail.files_total), (files, files));
+        assert_eq!(detail.bytes_done, detail.bytes_total);
+        assert_eq!(detail.active, None);
+        assert_eq!(progress.fraction(), 1.);
+        assert!(
+            progress
+                .items(0, 10)
+                .iter()
+                .all(|i| i.stage == Stage::Done && i.bytes_done == i.bytes_total)
+        );
+    }
+
+    #[test]
+    fn clones_a_whole_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("Album"), dir.path().join("to"));
+        let files = tree(&from);
+        std::fs::create_dir_all(to.join("album")).unwrap();
+
+        let progress = Progress::default();
+        ok(
+            &run(std::slice::from_ref(&from), &to, Mode::Copy, &progress),
+            1,
+        );
+        assert_eq!(names(&to), ["Album 2", "album"]);
+        assert!(
+            names(&to.join("album")).is_empty(),
+            "the taken one is untouched"
+        );
+        same_tree(&from, &to.join("Album 2"));
+        assert_eq!(names(&from), ["0", "1", "2"], "a copy leaves the original");
+        all_done(&progress, files);
+
+        // That was one clone. A locked folder clones too, and a name that
+        // has been taken since is left alone.
+        set_locked(&from, true);
+        assert!(clone_folder(&from, &to.join("Again")));
+        same_tree(&from, &to.join("Again"));
+        assert!(is_locked(&to.join("Again")));
+        set_locked(&to.join("Again"), false);
+        set_locked(&from, false);
+        assert!(!clone_folder(&from, &to.join("album")));
+        assert!(names(&to.join("album")).is_empty());
+    }
+
+    #[test]
+    fn a_link_back_into_its_own_folder_fails_instead_of_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("Loop");
+        std::fs::create_dir_all(from.join("inner")).unwrap();
+        std::os::unix::fs::symlink(&from, from.join("inner/back")).unwrap();
+        let to = dir.path().join("To");
+        std::fs::create_dir(&to).unwrap();
+        let outcome = run(
+            std::slice::from_ref(&from),
+            &to,
+            Mode::Copy,
+            &Progress::default(),
+        );
+        assert!(!outcome.failed.is_empty(), "{outcome:?}");
+        assert!(from.join("inner/back").exists());
+    }
+
+    #[test]
+    fn copies_many_files_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("Album"), dir.path().join("to"));
+        let files = tree(&from) + 1;
+        std::fs::create_dir(&to).unwrap();
+        // A link inside stops a whole-folder clone, and is copied as the file
+        // it points to.
+        std::fs::write(dir.path().join("elsewhere.txt"), b"linked").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.txt"), from.join("0/link.txt"))
+            .unwrap();
+
+        let progress = Progress::default();
+        ok(
+            &run(std::slice::from_ref(&from), &to, Mode::Copy, &progress),
+            1,
+        );
+        same_tree(&from, &to.join("Album"));
+        let copied = to.join("Album/0/link.txt");
+        assert!(!std::fs::symlink_metadata(&copied).unwrap().is_symlink());
+        all_done(&progress, files);
+
+        // A move removes each original after its copy, then the folders.
+        let item = local_item(&to.join("Album")).unwrap();
+        let moved = dir.path().join("moved");
+        copy_local(&item, &moved, Mode::Move, &Progress::default()).unwrap();
+        same_tree(&from, &moved);
+        assert_eq!(names(&to), Vec::<String>::new());
+
+        // A file that can't be read is named, inside its folder.
+        let locked = moved.join("2/5/250.jpg");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let item = local_item(&moved).unwrap();
+        let error =
+            copy_local(&item, &to.join("again"), Mode::Move, &Progress::default()).unwrap_err();
+        assert_eq!(
+            reason(&error),
+            "“2”: “5”: “250.jpg”: Seer doesn’t have permission. Allow access in System Settings › Privacy & Security › Files and Folders."
+        );
+        assert!(
+            moved.join("2/5").exists(),
+            "a folder is kept until it is empty"
+        );
     }
 }

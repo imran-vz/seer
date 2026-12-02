@@ -89,31 +89,17 @@ pub fn review(info: &MediaInfo) -> Vec<Issue> {
 
 /// The name a stream gets when it is named after its own facts.
 pub fn standard_name(stream: &Stream) -> Option<String> {
-    let codec = format::codec(&stream.codec);
-    match stream.kind {
-        StreamKind::Video if stream.flags.attached_picture => None,
-        StreamKind::Video => {
-            let size = match (stream.width, stream.height) {
-                (Some(w), Some(h)) => Some(
-                    format::resolution_class(w, h)
-                        .map(str::to_owned)
-                        .unwrap_or(format!("{w}×{h}")),
-                ),
-                _ => None,
-            };
-            let mut parts: Vec<String> = size.into_iter().chain([codec]).collect();
-            parts.extend(stream.dynamic_range().map(str::to_owned));
-            Some(parts.join(" "))
-        }
-        // Layout first, then the codec, as the file list's Audio column
-        // reads ("Mono AAC"), the way video leads with its size.
-        StreamKind::Audio => {
-            let mut parts: Vec<String> =
-                stream.channels.map(format::channels).into_iter().collect();
-            parts.push(codec);
-            parts.extend(stream.bit_rate.map(format::bitrate));
-            Some(parts.join(" "))
-        }
+    // Named as the file list names them, then the range or bit rate.
+    let (name, extra) = match stream.kind {
+        StreamKind::Video if stream.flags.attached_picture => return None,
+        StreamKind::Video => (
+            format::video_name(&stream.codec, stream.width, stream.height),
+            stream.dynamic_range().map(str::to_owned),
+        ),
+        StreamKind::Audio => (
+            format::audio_name(&stream.codec, stream.channels),
+            stream.bit_rate.map(format::bitrate),
+        ),
         StreamKind::Subtitle => {
             let mut name = format::language(stream.language.as_deref()?);
             if stream.flags.hearing_impaired {
@@ -122,10 +108,14 @@ pub fn standard_name(stream: &Stream) -> Option<String> {
             if stream.flags.forced {
                 name.push_str(" Forced");
             }
-            Some(name)
+            return Some(name);
         }
-        StreamKind::Attachment | StreamKind::Data => None,
-    }
+        StreamKind::Attachment | StreamKind::Data => return None,
+    };
+    Some(match extra {
+        Some(extra) => format!("{name} {extra}"),
+        None => name,
+    })
 }
 
 const TLDS: &[&str] = &[
@@ -154,42 +144,12 @@ pub fn has_web_address(text: &str) -> bool {
 }
 
 /// Words that describe streams in general and never contradict one.
+#[rustfmt::skip]
 const NEUTRAL: &[&str] = &[
-    "audio",
-    "video",
-    "track",
-    "stream",
-    "subtitle",
-    "subtitles",
-    "subs",
-    "sub",
-    "surround",
-    "hdr",
-    "hdr10",
-    "sdr",
-    "10bit",
-    "8bit",
-    "bit",
-    "kbps",
-    "kb/s",
-    "mbps",
-    "khz",
-    "hz",
-    "fps",
-    "ch",
-    "channels",
-    "channel",
-    "original",
-    "atmos",
-    "full",
-    "sdh",
-    "forced",
-    "cc",
-    "default",
-    "main",
-    "hd",
-    "ma",
-    "lossless",
+    "audio", "video", "track", "stream", "subtitle", "subtitles", "subs", "sub", "surround", "hdr",
+    "hdr10", "sdr", "10bit", "8bit", "bit", "kbps", "kb/s", "mbps", "khz", "hz", "fps", "ch",
+    "channels", "channel", "original", "atmos", "full", "sdh", "forced", "cc", "default", "main",
+    "hd", "ma", "lossless",
 ];
 
 /// Names for each codec, with punctuation removed. A word naming a codec
@@ -286,26 +246,23 @@ fn word_fits(word: &str, stream: &Stream) -> bool {
         .find(|(codec, _)| *codec == stream.codec)
         .map(|(_, words)| *words);
     let own_pcm = stream.codec.starts_with("pcm_") && squashed == "pcm";
-    if own_pcm || own.is_some_and(|words| words.contains(&squashed.as_str())) {
-        return true;
-    }
-    if let Some(words) = own {
-        for name in words {
-            if let Some(rest) = squashed.strip_prefix(name) {
-                let count = match rest {
-                    "10" => Some(1),
-                    "20" => Some(2),
-                    "51" => Some(6),
-                    "71" => Some(8),
-                    _ => None,
-                };
-                if count.is_some() && count == stream.channels {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let channels = |rest: &str| match rest {
+        "10" => Some(1),
+        "20" => Some(2),
+        "51" => Some(6),
+        "71" => Some(8),
+        _ => None,
+    };
+    own_pcm
+        || own.is_some_and(|words| {
+            words.iter().any(|name| {
+                *name == squashed
+                    || squashed
+                        .strip_prefix(name)
+                        .and_then(channels)
+                        .is_some_and(|count| Some(count) == stream.channels)
+            })
+        })
 }
 
 /// What [`video_files`] found under a folder: every video, and every place
@@ -365,13 +322,7 @@ pub fn video_files(root: &Path, cancel: &AtomicBool) -> Videos {
             };
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(Kind::from_extension)
-                    == Some(Kind::Video)
-            {
+            } else if kind.is_file() && Kind::of_file(&path) == Kind::Video {
                 found.files.push(path);
             }
         }
@@ -393,32 +344,11 @@ pub fn video_files(root: &Path, cancel: &AtomicBool) -> Videos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::StreamFlags;
 
     fn stream(index: usize, kind: StreamKind, codec: &str, title: &str) -> Stream {
         Stream {
-            index,
-            kind,
-            codec: codec.into(),
-            codec_description: None,
-            profile: None,
-            language: None,
             title: (!title.is_empty()).then(|| title.to_owned()),
-            flags: StreamFlags::default(),
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
-            width: None,
-            height: None,
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
-            channels: None,
-            channel_layout: None,
+            ..Stream::new(index, kind, codec)
         }
     }
 
@@ -446,13 +376,12 @@ mod tests {
             container: "matroska".into(),
             container_description: "Matroska".into(),
             duration: 60.,
-            bit_rate: 0,
             tags: title
                 .map(|t| ("title".to_owned(), t.to_owned()))
                 .into_iter()
                 .collect(),
             streams,
-            chapters: Vec::new(),
+            ..Default::default()
         }
     }
 

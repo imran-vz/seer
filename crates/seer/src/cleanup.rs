@@ -273,11 +273,12 @@ impl Cleanup {
         self.files.iter().any(Flagged::fixed)
     }
 
-    /// Some video was found but could not be read.
-    fn has_unreadable(&self) -> bool {
+    /// How many videos were found but could not be read.
+    fn unreadable(&self) -> usize {
         self.files
             .iter()
-            .any(|file| matches!(file.state, FileState::Unreadable))
+            .filter(|file| matches!(file.state, FileState::Unreadable))
+            .count()
     }
 
     /// Rewrites each chosen file in turn. One at a time: each is a full copy
@@ -394,11 +395,7 @@ impl Cleanup {
         } else {
             ""
         };
-        let unreadable = self
-            .files
-            .iter()
-            .filter(|f| matches!(f.state, FileState::Unreadable))
-            .count();
+        let unreadable = self.unreadable();
         let flagged = self.files.iter().filter(|f| !f.issues.is_empty()).count();
         let issues: usize = self.files.iter().map(|f| f.issues.len()).sum();
         let (fixed_files, fixed_names) = self
@@ -506,51 +503,15 @@ impl Cleanup {
                             .child("Couldn’t be read")
                             .tip("Seer couldn’t read this file, so its stream names weren’t checked.", None),
                     };
-                    div()
-                        .id(("file", f))
-                        .min_h(size::ROW)
-                        .w_full()
-                        .px(size::SHEET_PADDING)
-                        .py(size::GAP_TINY)
-                        .flex()
-                        .items_center()
-                        .gap(size::GAP)
-                        // A hairline between one file's names and the next.
-                        .when(r > 0, |this| {
-                            this.border_t(size::HAIRLINE).border_color(t.separator)
-                        })
-                        // Seer's own glyph, as the file list draws it.
-                        .child(ui::kind_glyph(ui::Glyph::Video, false, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(file.name.clone()),
-                                )
-                                // Two files may share a name in different
-                                // subfolders.
-                                .when_some(file.folder.clone(), |this, folder| {
-                                    this.child(
-                                        div()
-                                            .text_size(text::SMALL)
-                                            .line_height(text::SMALL_LINE)
-                                            .text_color(t.secondary_label)
-                                            .child(folder),
-                                    )
-                                }),
-                        )
-                        .child(
-                            state
-                                .flex_none()
-                                .text_size(text::SMALL)
-                                .font_features(theme::tabular()),
-                        )
-                        .into_any_element()
+                    item_row(
+                        ("file", f).into(),
+                        r == 0,
+                        ui::Glyph::Video,
+                        file.name.clone(),
+                        file.folder.clone(),
+                        state.font_features(theme::tabular()),
+                        cx,
+                    )
                 }
                 Row::Issue(f, i) => {
                     let file = &self.files[f];
@@ -580,7 +541,7 @@ impl Cleanup {
                         &old_name,
                         &new_name,
                         issue.reason.label(),
-                        matches!(file.state, FileState::Fixed(..)) && ticked,
+                        file.fixed() && ticked,
                     );
                     let entity = entity.clone();
                     // Names take the room they need; when the row runs out
@@ -659,46 +620,12 @@ impl Cleanup {
                         true => (folder_name(&self.root), None),
                         false => self::place(&place.path, &self.root),
                     };
-                    div()
-                        .id(("unread", u))
-                        .min_h(size::ROW)
-                        .w_full()
-                        .px(size::SHEET_PADDING)
-                        .py(size::GAP_TINY)
-                        .flex()
-                        .items_center()
-                        .gap(size::GAP)
-                        .when(r > 0, |this| {
-                            this.border_t(size::HAIRLINE).border_color(t.separator)
-                        })
-                        .child(ui::kind_glyph(glyph, false, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                                .when_some(folder, |this, folder| {
-                                    this.child(
-                                        div()
-                                            .text_size(text::SMALL)
-                                            .line_height(text::SMALL_LINE)
-                                            .text_color(t.secondary_label)
-                                            .child(folder),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id(("unread-state", u))
-                                .flex_none()
-                                .text_size(text::SMALL)
-                                .text_color(t.orange)
-                                .child("Couldn’t be read")
-                                .tip(why, None),
-                        )
-                        .into_any_element()
+                    let state = div()
+                        .id(("unread-state", u))
+                        .text_color(t.orange)
+                        .child("Couldn’t be read")
+                        .tip(why, None);
+                    item_row(("unread", u).into(), r == 0, glyph, name, folder, state, cx)
                 }
             })
             .collect()
@@ -713,6 +640,54 @@ fn spoken_edit(stream: &str, old: &str, new: &str, reason: &str, fixed: bool) ->
     format!("{stream}: “{old}” to “{new}”. {reason}.{done}")
 }
 
+/// A row of the review naming a file or a place: Seer's own glyph for it,
+/// as the file list draws it, its name over the subfolder it is in (two
+/// files may share a name in different subfolders), and its `state` at the
+/// end. A hairline sets off every row but the first.
+fn item_row(
+    id: ElementId,
+    first: bool,
+    glyph: ui::Glyph,
+    name: String,
+    folder: Option<String>,
+    state: Stateful<Div>,
+    cx: &App,
+) -> AnyElement {
+    let t = Theme::of(cx);
+    div()
+        .id(id)
+        .min_h(size::ROW)
+        .w_full()
+        .px(size::SHEET_PADDING)
+        .py(size::GAP_TINY)
+        .flex()
+        .items_center()
+        .gap(size::GAP)
+        .when(!first, |this| {
+            this.border_t(size::HAIRLINE).border_color(t.separator)
+        })
+        .child(ui::kind_glyph(glyph, None, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                .when_some(folder, |this, folder| {
+                    this.child(
+                        div()
+                            .text_size(text::SMALL)
+                            .line_height(text::SMALL_LINE)
+                            .text_color(t.secondary_label)
+                            .child(folder),
+                    )
+                }),
+        )
+        .child(state.flex_none().text_size(text::SMALL))
+        .into_any_element()
+}
+
 /// What could not be read, for the status line: "1 couldn’t be read" when
 /// it is only videos (it follows "7 videos checked"), else each kind named,
 /// "1 video and 1 folder couldn’t be read". `None` when everything was read.
@@ -722,15 +697,11 @@ fn unread_phrase(videos_unread: usize, places: &[Unread]) -> Option<String> {
     if folders == 0 && items == 0 {
         return (videos_unread > 0).then(|| format!("{videos_unread} couldn’t be read"));
     }
-    let counted = |n: usize, one: &str, many: &str| match n {
-        0 => None,
-        1 => Some(format!("1 {one}")),
-        n => Some(format!("{n} {many}")),
-    };
+    let counted = |n: usize, noun: &str| (n > 0).then(|| format::count(n, noun));
     let parts: Vec<String> = [
-        counted(videos_unread, "video", "videos"),
-        counted(folders, "folder", "folders"),
-        counted(items, "item", "items"),
+        counted(videos_unread, "video"),
+        counted(folders, "folder"),
+        counted(items, "item"),
     ]
     .into_iter()
     .flatten()
@@ -744,25 +715,16 @@ fn unread_phrase(videos_unread: usize, places: &[Unread]) -> Option<String> {
 }
 
 fn videos(n: usize) -> String {
-    match n {
-        1 => "1 video".to_owned(),
-        n => format!("{n} videos"),
-    }
+    format::count(n, "video")
 }
 
 /// The Fix button's label, from the names it will rewrite.
 fn fix_label(names: usize) -> String {
-    match names {
-        1 => "Fix 1 Name".to_owned(),
-        n => format!("Fix {n} Names"),
-    }
+    format!("Fix {}", format::count(names, "Name"))
 }
 
 fn names(n: usize) -> String {
-    match n {
-        1 => "1 name".to_owned(),
-        n => format!("{n} names"),
-    }
+    format::count(n, "name")
 }
 
 /// A file's name, and the folder it is in below `root` (`None` when it is
@@ -840,23 +802,23 @@ impl Render for Cleanup {
         let close = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             ui::Button::new(id, label).on_click(cx.listener(|this, _, _, cx| this.close(cx)))
         };
+        // While the scan runs: how far it has got, and the way to stop it.
+        let scanning = |sheet: ui::Sheet, cx: &mut Context<Self>| {
+            let fraction = match self.total {
+                Some(total) if total > 0 => self.checked as f32 / total as f32,
+                _ => 0.,
+            };
+            sheet
+                .note(ui::progress_bar(fraction, cx))
+                .button(close("cancel-cleanup", "Cancel", cx))
+        };
 
         if self.rows.is_empty() {
             // Still looking, or nothing to fix: the compact sheet, with no
             // list, no mode and no warning. It keeps its width from the
             // scan to the result; it widens only when there are rows.
             return match self.scanning {
-                true => {
-                    let fraction = match self.total {
-                        Some(total) if total > 0 => self.checked as f32 / total as f32,
-                        _ => 0.,
-                    };
-                    sheet.note(ui::progress_bar(fraction, cx)).button(close(
-                        "cancel-cleanup",
-                        "Cancel",
-                        cx,
-                    ))
-                }
+                true => scanning(sheet, cx),
                 false => sheet.button(close("close-cleanup", "Done", cx).primary()),
             };
         }
@@ -926,15 +888,7 @@ impl Render for Cleanup {
         // Rows arrive while the scan runs; the review is approved once it is
         // whole, so Fix waits for the scan.
         if self.scanning {
-            let fraction = match self.total {
-                Some(total) if total > 0 => self.checked as f32 / total as f32,
-                _ => 0.,
-            };
-            let sheet = sheet.note(ui::progress_bar(fraction, cx)).button(close(
-                "cancel-cleanup",
-                "Cancel",
-                cx,
-            ));
+            let sheet = scanning(sheet, cx);
             return match names {
                 0 => sheet,
                 n => sheet.button(
@@ -948,7 +902,7 @@ impl Render for Cleanup {
         if names == 0 {
             // Everything fixed, everything unticked, or nothing readable.
             if !has_issues {
-                sheet = sheet.note(match (self.unread.is_empty(), self.has_unreadable()) {
+                sheet = sheet.note(match (self.unread.is_empty(), self.unreadable() > 0) {
                     (true, _) => "Names in a file Seer can’t read aren’t checked.",
                     (false, false) => "Videos in a folder Seer can’t read aren’t checked.",
                     (false, true) => "Names in files and folders Seer can’t read aren’t checked.",
@@ -985,7 +939,7 @@ mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
     use super::{place, spoken_edit, stream_identity, unread_phrase, worth_reviewing};
     use seer_core::fs::{Entry, Kind};
-    use seer_core::probe::{MediaInfo, Stream, StreamFlags, StreamKind};
+    use seer_core::probe::{MediaInfo, Stream, StreamKind};
     use seer_core::titles::{self, Unread};
     use std::path::{Path, PathBuf};
 
@@ -1027,28 +981,10 @@ mod tests {
 
     fn stream(index: usize, kind: StreamKind, codec: &str, language: Option<&str>) -> Stream {
         Stream {
-            index,
-            kind,
-            codec: codec.into(),
-            codec_description: None,
-            profile: None,
             language: language.map(str::to_owned),
             title: Some("www.rips.example".into()),
-            flags: StreamFlags::default(),
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
-            width: None,
-            height: None,
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
             channels: Some(2),
-            channel_layout: None,
+            ..Stream::new(index, kind, codec)
         }
     }
 
@@ -1058,7 +994,6 @@ mod tests {
             container: "matroska".into(),
             container_description: "Matroska".into(),
             duration: 60.,
-            bit_rate: 0,
             tags: vec![("title".into(), "www.rips.example".into())],
             streams: vec![
                 stream(0, StreamKind::Video, "h264", Some("und")),
@@ -1066,7 +1001,7 @@ mod tests {
                 stream(2, StreamKind::Audio, "aac", Some("tam")),
                 stream(3, StreamKind::Subtitle, "subrip", None),
             ],
-            chapters: Vec::new(),
+            ..Default::default()
         };
         let names: Vec<String> = titles::review(&info)
             .iter()

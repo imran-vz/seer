@@ -5,13 +5,12 @@
 //! Only text is sent: the file name and a few facts read from the file. The
 //! media itself never leaves the Mac. Calls block, so run them off the main thread.
 
-use crate::platform;
+use crate::{platform, state};
 use anyhow::{Context, Result, anyhow, bail};
 use security_framework::passwords::{get_generic_password, set_generic_password};
 use seer_core::naming::{self, Identity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::time::Duration;
 
 const KEYCHAIN_SERVICE: &str = "codes.imran.seer";
@@ -115,27 +114,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn file() -> Option<PathBuf> {
-        Some(dirs::data_dir()?.join("Seer").join("ai.json"))
-    }
-
     pub fn load() -> Settings {
-        Self::file()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        state::load_json("ai.json")
     }
 
     pub fn save(&self) {
-        let Some(file) = Self::file() else { return };
-        let write = || -> Result<()> {
-            std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
-            std::fs::write(&file, serde_json::to_vec_pretty(self)?)?;
-            Ok(())
-        };
-        if let Err(e) = write() {
-            log::warn!("could not save AI settings: {e:#}");
-        }
+        state::save_json("ai.json", self, "AI settings");
     }
 
     /// The model for a service: what was typed, else its default. May be empty.
@@ -278,21 +262,13 @@ fn ask_anthropic(model: &str, key: &str, facts: &str) -> Result<Value> {
             "format": { "type": "json_schema", "schema": answer_schema() }
         }
     });
-    let mut response = agent()
+    let sent = agent()
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", key)
         .header("anthropic-version", "2026-10-21")
         .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .send_json(&body)
-        .map_err(|e| anyhow!("Could not reach Anthropic: {e}"))?;
-    let status = response.status().as_u16();
-    let reply: Value = response
-        .body_mut()
-        .read_json()
-        .context("The reply was not valid JSON")?;
-    if status != 200 {
-        return Err(explain(Provider::Anthropic, status, &reply));
-    }
+        .send_json(&body);
+    let reply = read_reply(sent, Provider::Anthropic, "Anthropic")?;
     match reply["stop_reason"].as_str() {
         Some("refusal") => bail!("Claude declined to answer for this file."),
         Some("max_tokens") => bail!("The answer was cut off. Try again."),
@@ -304,6 +280,25 @@ fn ask_anthropic(model: &str, key: &str, facts: &str) -> Result<Value> {
         .and_then(|block| block["text"].as_str())
         .context("The reply had no answer in it")?;
     parse_answer(text)
+}
+
+/// The JSON a request to `service` came back with, or why there is none:
+/// it could not be sent, the reply was not JSON, or it was not a success.
+fn read_reply(
+    sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    provider: Provider,
+    service: &str,
+) -> Result<Value> {
+    let mut response = sent.map_err(|e| anyhow!("Could not reach {service}: {e}"))?;
+    let status = response.status().as_u16();
+    let reply: Value = response
+        .body_mut()
+        .read_json()
+        .context("The reply was not valid JSON")?;
+    if status != 200 {
+        return Err(explain(provider, status, &reply));
+    }
+    Ok(reply)
 }
 
 /// The OpenAI chat completions format, which OpenRouter also speaks.
@@ -325,19 +320,11 @@ fn ask_openai_compatible(
             "json_schema": { "name": "identity", "strict": true, "schema": answer_schema() }
         }
     });
-    let mut response = agent()
+    let sent = agent()
         .post(&format!("{base}/chat/completions"))
         .header("Authorization", &format!("Bearer {key}"))
-        .send_json(&body)
-        .map_err(|e| anyhow!("Could not reach {}: {e}", provider.label()))?;
-    let status = response.status().as_u16();
-    let reply: Value = response
-        .body_mut()
-        .read_json()
-        .context("The reply was not valid JSON")?;
-    if status != 200 {
-        return Err(explain(provider, status, &reply));
-    }
+        .send_json(&body);
+    let reply = read_reply(sent, provider, provider.label())?;
     // OpenRouter can report an upstream failure inside a 200.
     if let Some(message) = reply["error"]["message"].as_str() {
         bail!("{} reported a problem: {message}", provider.label());

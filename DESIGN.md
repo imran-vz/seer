@@ -202,6 +202,7 @@ tone. A test proves the two tones resolve to two colours.
 | `destructive` | `red` | `red`, lightened until 4.5:1 | A Destructive button's label, readable on the button's own fill and its hover (`theme::readable_on`) |
 | `data_video` | #0E756E | #3FB8AF | Video series, share bar and stream mark |
 | `data_audio` | #A86B0B | #E0A33E | Audio share bar and stream mark |
+| `code_keyword`, `code_string`, `code_comment`, `code_number`, `code_function`, `code_type` | #9B2393, #C41A16, #5D6C79, #1C00CF, #326D74, #0B4F79 | #FF7AB2, #FC6A5D, #8A99A6, #D9C97C, #67B7A4, #5DD8FF | Syntax colours in a text preview, Xcode's, each settled to 4.5:1 on `surface_content` (`theme::readable_on`). Constants and Markdown headings share keyword's ink, so a file reads in six colours, not twelve |
 
 Selection and primary foregrounds are resolved against the actual fill
 (`theme::ink_on`): white is preferred; if neither white nor near-black reads
@@ -423,6 +424,35 @@ All in `ui.rs`; see its doc comments for signatures.
   Return when the sheet itself holds focus. Escape and the default button
   close it; focus returns to where it was (the list, a menu's trigger).
   Assistive technology reads it as a dialog named by its title.
+- **Preview sheet.** Quick Look is a sheet that fills the window
+  (`Sheet::fill`): up to `SHEET_FILL_MAX` wide, a gutter's inset from every
+  edge, its body edge to edge with no scroll of its own, because each body
+  scrolls itself. It keeps focus on itself, not its first control, so the
+  arrows still move through the list beneath. Title is the file's name; the
+  status line is kind, then pages, lines or duration and codec, then size
+  and date. One Primary, "Open with *app*" (the system's default app for
+  the file), or "Open" for a folder, which opens in Seer. The footer note
+  says when less than the whole file is shown. Bodies:
+  - *Image:* ImageIO thumbnail at the sheet's pixel size, scaled down to
+    fit, never up; an animated GIF plays.
+  - *PDF:* every page, centred, `PREVIEW_PAGE_GAP` apart, drawn by Core
+    Graphics at the width shown and redrawn when it changes; only the
+    `PAGES_KEPT` pages nearest the scroll position stay in memory.
+  - *Video and audio:* AVFoundation plays it; video frames are drawn by
+    GPUI (`surface`), not a native view, so the sheet keeps its corners.
+    A transport bar under it: Play/Pause, the time, a scrubber in the
+    stream's data hue, the duration. Audio shows its cover art, or the
+    kind glyph. A container the system can't play (Matroska, AVI) shows
+    nine stills spread across it, decoded by FFmpeg, each with its time.
+  - *Text and code:* the platform's monospaced face (`platform::mono_font`)
+    at `text::CODE`, line numbers in a gutter as wide as the last number,
+    syntax colours (`theme::code`). A long line wraps onto rows without a
+    number. Above 4 MB only the start is read; above 1 MB it is not coloured.
+  - *Markdown:* Rendered or Text, from a segmented control in the header;
+    the choice is remembered for the session. Images resolve against the
+    file's folder.
+  - *Folder and anything else:* the system's icon at 128pt, with the item
+    count for a folder.
 - **Context menu.** Seer's, not the OS's (see Metrics, Menus). The row it
   was opened on keeps its focused selection colour while it is open. It
   opens from the keyboard too (`ui::KeyMenu`, the same builder): the
@@ -447,12 +477,20 @@ All in `ui.rs`; see its doc comments for signatures.
   the I-beam over editable text and resize cursors on dividers.
 - **Keys** come from `platform::keys`, per OS. On the Mac: Cmd-Down or
   double-click opens. Cmd-Up goes to the enclosing folder. Cmd-[ and Cmd-] go
-  back and forward. Return renames. Space is Quick Look. Cmd-Delete moves to
+  back and forward. Return renames. Space (or Cmd-Y) is Quick Look. Cmd-Delete moves to
   Trash. Cmd-Shift-N new folder. Cmd-Shift-. toggles hidden files. Cmd-F
   search. Cmd-Opt-I inspector. Cmd-Opt-S sidebar. Cmd-R reveal in Finder.
   Cmd-B analyse bit rate. Cmd-Shift-K clean up stream names. Cmd-Shift-J
   shows transfers. Ctrl-Return opens the focused row's context menu
   (Shift+F10 or the Menu key elsewhere).
+- **Quick Look.** Space opens a preview of the lead selected row and
+  Space or Escape closes it. While it is open the arrows (and Home, End)
+  move the selection under it, and it follows: the previous file's
+  decoding stops, its playback stops at once, its textures are freed.
+  Opening another folder closes it. Return plays or pauses, Left and Right
+  skip 5 seconds; Page Up and Page Down scroll pages and text. Cmd-Down
+  opens the file, as a double-click would. Nothing on a phone is read
+  without copying it, so a device's file says so instead.
 - **Menus.** App and Window (Mac only), File, Edit, View, Go, from one table
   (`actions::command_menus`). Unavailable items are disabled, not hidden,
   from one `actions::Availability` (selection, clipboard, history, Clean Up
@@ -700,7 +738,9 @@ it opens on.
 - **Stack.** Rust, GPUI via `gpui-kit` (pinned exactly). FFmpeg libraries
   in-process for probing, packet reads and lossless remuxing; the `ffmpeg`
   binary only for re-encoding. SQLite (`rusqlite`, bundled) for cache and job
-  history. `objc2` for AppKit, ImageIO and Quick Look.
+  history. `objc2` for AppKit, ImageIO, Core Graphics (PDF pages) and
+  AVFoundation (playback). syntect, with bat's grammars, for syntax
+  colours.
 - **Layers.** `seer-core` knows nothing about UI: file listing, probing,
   bitrate analysis, rename rules, jobs, cache. It is plain synchronous Rust
   with unit tests. `seer` is the GPUI app and calls core only from background
@@ -713,4 +753,8 @@ it opens on.
   under 50ms (35ms measured; `cargo test -p seer-core --release -- --ignored
   listing_speed`). Lists are virtualised, so frame cost does not grow with
   folder size. Probe results are cached by file fingerprint (size, mtime,
-  head and tail hash), so nothing is probed twice.
+  head and tail hash), so nothing is probed twice. Copies and moves are at
+  least as quick as `cp -c`, `ditto` and `mv` (`cargo test -p seer-core
+  --release -- --ignored --nocapture copy_speed`): 5,000 small files copy
+  in about 40ms on one APFS disk, where `cp -c` takes 560ms, and in
+  about half `ditto`'s time to another disk.

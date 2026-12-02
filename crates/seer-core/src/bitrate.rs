@@ -1,9 +1,8 @@
 //! Bitrate over time, computed from packet sizes. Nothing is decoded.
 
-use crate::probe::StreamKind;
+use crate::probe::{self, StreamKind};
 use anyhow::{Context, Result, bail};
 use ff::ffi;
-use ff::media::Type;
 use ffmpeg_the_third as ff;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -40,10 +39,9 @@ pub struct Analysis {
     pub stats: Stats,
     /// Streams that carried data, largest first.
     pub streams: Vec<Series>,
-    pub packets: u64,
 }
 
-/// Raised when `cancel` is set while analysing.
+/// Raised when `cancel` is set while analysing, rewriting or transferring.
 #[derive(Debug)]
 pub struct Cancelled;
 
@@ -65,10 +63,7 @@ pub fn analyze(
     let mut input =
         ff::format::input(path).with_context(|| format!("could not read {}", path.display()))?;
 
-    let declared = match input.duration() {
-        d if d > 0 => d as f64 / ffi::AV_TIME_BASE as f64,
-        _ => 0.0,
-    };
+    let declared = probe::seconds(input.duration());
     let interval = interval_for(declared);
 
     struct Track {
@@ -183,19 +178,9 @@ pub fn analyze(
         let params = stream.parameters();
         streams.push(Series {
             stream_index: index,
-            kind: match params.medium() {
-                Type::Video => StreamKind::Video,
-                Type::Audio => StreamKind::Audio,
-                Type::Subtitle => StreamKind::Subtitle,
-                Type::Attachment => StreamKind::Attachment,
-                _ => StreamKind::Data,
-            },
+            kind: params.medium().into(),
             codec: params.id().name().to_owned(),
-            language: stream
-                .metadata()
-                .get("language")
-                .filter(|l| *l != "und")
-                .map(str::to_owned),
+            language: probe::language(&stream.metadata()),
             total_bytes: track.total,
             rates: to_rates(&track.bytes),
         });
@@ -213,7 +198,6 @@ pub fn analyze(
         overall,
         stats,
         streams,
-        packets,
     })
 }
 

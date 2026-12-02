@@ -18,6 +18,18 @@ pub enum StreamKind {
     Data,
 }
 
+impl From<Type> for StreamKind {
+    fn from(medium: Type) -> StreamKind {
+        match medium {
+            Type::Video => StreamKind::Video,
+            Type::Audio => StreamKind::Audio,
+            Type::Subtitle => StreamKind::Subtitle,
+            Type::Attachment => StreamKind::Attachment,
+            _ => StreamKind::Data,
+        }
+    }
+}
+
 impl StreamKind {
     pub fn label(self) -> &'static str {
         match self {
@@ -76,6 +88,34 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// A stream that says nothing about itself beyond its codec.
+    pub fn new(index: usize, kind: StreamKind, codec: impl Into<String>) -> Stream {
+        Stream {
+            index,
+            kind,
+            codec: codec.into(),
+            codec_description: None,
+            profile: None,
+            language: None,
+            title: None,
+            flags: StreamFlags::default(),
+            bit_rate: None,
+            duration: None,
+            tags: Vec::new(),
+            width: None,
+            height: None,
+            frame_rate: None,
+            pixel_format: None,
+            bit_depth: None,
+            color_space: None,
+            color_transfer: None,
+            color_primaries: None,
+            sample_rate: None,
+            channels: None,
+            channel_layout: None,
+        }
+    }
+
     /// "HDR10", "HLG" or "Dolby Vision"-style label from the transfer curve.
     pub fn dynamic_range(&self) -> Option<&'static str> {
         match self.color_transfer.as_deref()? {
@@ -93,7 +133,7 @@ pub struct Chapter {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaInfo {
     /// Short demuxer name, e.g. "matroska,webm".
     pub container: String,
@@ -133,10 +173,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     let input =
         ff::format::input(path).with_context(|| format!("could not read {}", path.display()))?;
 
-    let duration = match input.duration() {
-        d if d > 0 => d as f64 / ffi::AV_TIME_BASE as f64,
-        _ => 0.0,
-    };
+    let duration = seconds(input.duration());
 
     let streams = input.streams().map(|s| read_stream(&s)).collect();
     let chapters = input
@@ -162,6 +199,22 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
     })
 }
 
+/// Seconds from a timestamp in FFmpeg's own time base, as the container's
+/// duration and start are given. Zero when it is unset or negative.
+pub(crate) fn seconds(timestamp: i64) -> f64 {
+    match timestamp {
+        t if t > 0 => t as f64 / f64::from(ffi::AV_TIME_BASE),
+        _ => 0.,
+    }
+}
+
+/// A stream's language tag, unless it is FFmpeg's "und" for undetermined.
+pub(crate) fn language(meta: &ff::DictionaryRef) -> Option<String> {
+    meta.get("language")
+        .filter(|l| *l != "und")
+        .map(str::to_owned)
+}
+
 fn read_stream(stream: &ff::Stream) -> Stream {
     let params = stream.parameters();
     let disposition = stream.disposition();
@@ -170,13 +223,7 @@ fn read_stream(stream: &ff::Stream) -> Stream {
     // SAFETY: the parameters pointer is valid for the life of `stream`.
     let raw = unsafe { &*params.as_ptr() };
 
-    let kind = match params.medium() {
-        Type::Video => StreamKind::Video,
-        Type::Audio => StreamKind::Audio,
-        Type::Subtitle => StreamKind::Subtitle,
-        Type::Attachment => StreamKind::Attachment,
-        _ => StreamKind::Data,
-    };
+    let kind = StreamKind::from(params.medium());
 
     let descriptor = unsafe { ffi::avcodec_descriptor_get(raw.codec_id).as_ref() };
     let codec_description = descriptor.and_then(|d| c_string(d.long_name));
@@ -191,15 +238,9 @@ fn read_stream(stream: &ff::Stream) -> Stream {
     };
 
     let mut out = Stream {
-        index: stream.index(),
-        kind,
-        codec: id.name().to_owned(),
         codec_description,
         profile,
-        language: meta
-            .get("language")
-            .filter(|l| *l != "und")
-            .map(str::to_owned),
+        language: language(&meta),
         title: meta.get("title").map(str::to_owned),
         flags: StreamFlags {
             default: disposition.contains(Disposition::DEFAULT),
@@ -214,17 +255,7 @@ fn read_stream(stream: &ff::Stream) -> Stream {
         bit_rate,
         duration,
         tags: tags(meta.iter()),
-        width: None,
-        height: None,
-        frame_rate: None,
-        pixel_format: None,
-        bit_depth: None,
-        color_space: None,
-        color_transfer: None,
-        color_primaries: None,
-        sample_rate: None,
-        channels: None,
-        channel_layout: None,
+        ..Stream::new(stream.index(), kind, id.name())
     };
 
     match kind {

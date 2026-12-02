@@ -6,18 +6,12 @@
 
 use block2::RcBlock;
 use gpui_kit::{Hsla, RenderImage, Rgba};
-use image::{Frame, RgbaImage};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSColorSpace,
     NSCompositingOperation, NSGraphicsContext, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo,
-    CGImageByteOrderInfo,
-};
 use objc2_foundation::NSString;
-use smallvec::SmallVec;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
@@ -44,19 +38,23 @@ pub fn system_colors(dark: bool) -> SystemColors {
         let selection = srgb(&NSColor::selectedContentBackgroundColor());
         sink.set(accent.zip(selection));
     });
-    unsafe {
-        let name = if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        };
-        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
-            appearance.performAsCurrentDrawingAppearance(&read);
-        }
+    if let Some(appearance) = aqua(dark) {
+        appearance.performAsCurrentDrawingAppearance(&read);
     }
     match out.get() {
         Some((accent, selection)) => SystemColors { accent, selection },
         None => fallback,
+    }
+}
+
+/// The system's standard appearance, dark or light.
+fn aqua(dark: bool) -> Option<objc2::rc::Retained<NSAppearance>> {
+    // SAFETY: the appearance names are statics AppKit defines.
+    unsafe {
+        NSAppearance::appearanceNamed(match dark {
+            true => NSAppearanceNameDarkAqua,
+            false => NSAppearanceNameAqua,
+        })
     }
 }
 
@@ -90,20 +88,8 @@ pub fn file_icon(path: &Path, is_dir: bool, pixels: usize) -> Option<Arc<RenderI
         workspace.iconForFile(&NSString::from_str(&path.to_string_lossy()))
     };
 
-    let space = CGColorSpace::new_device_rgb()?;
-    // BGRA in memory, which is what GPUI's renderer takes.
-    let layout = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    let mut bgra = unsafe {
-        let context = CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            pixels,
-            pixels,
-            8,
-            pixels * 4,
-            Some(&space),
-            layout,
-        )?;
-        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false);
+    crate::pictures::bitmap(pixels, pixels, |context| {
+        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(context, false);
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&graphics));
         icon.drawInRect_fromRect_operation_fraction(
@@ -116,29 +102,18 @@ pub fn file_icon(path: &Path, is_dir: bool, pixels: usize) -> Option<Arc<RenderI
             1.0,
         );
         NSGraphicsContext::restoreGraphicsState_class();
+    })
+}
 
-        let data = CGBitmapContextGetData(Some(&context)) as *const u8;
-        if data.is_null() {
-            return None;
-        }
-        std::slice::from_raw_parts(data, pixels * pixels * 4).to_vec()
-    };
-
-    // Core Graphics premultiplies alpha; GPUI expects straight alpha.
-    for px in bgra.as_chunks_mut::<4>().0 {
-        let a = px[3] as u32;
-        if a != 0 && a != 255 {
-            for c in &mut px[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-
-    let buffer = RgbaImage::from_raw(pixels as u32, pixels as u32, bgra)?;
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
-        Frame::new(buffer),
-        1,
-    ))))
+/// What the app that opens `path` by default is called ("Preview",
+/// "IINA"). `None` when no app claims it.
+pub fn default_app(path: &Path) -> Option<String> {
+    use objc2_foundation::{NSFileManager, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
+    let name = NSFileManager::defaultManager().displayNameAtPath(&*app.path()?);
+    let name = name.to_string();
+    Some(name.strip_suffix(".app").unwrap_or(&name).to_owned())
 }
 
 /// Icons by file type and size in points.
@@ -148,20 +123,17 @@ thread_local! {
     static ICONS: std::cell::RefCell<IconCache> = Default::default();
 }
 
-/// Finder icon for an entry, cached per file type. `points` is the display
+/// Finder icon for a file, cached per file type. `points` is the display
 /// size; the bitmap is rendered at twice that for Retina.
-pub fn icon_for(path: &Path, is_dir: bool, points: usize) -> Option<Arc<RenderImage>> {
-    let key = if is_dir {
-        "/".to_owned()
-    } else {
-        path.extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    };
+pub fn icon_for(path: &Path, points: usize) -> Option<Arc<RenderImage>> {
+    let key = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     ICONS.with_borrow_mut(|icons| {
         icons
             .entry((key, points))
-            .or_insert_with(|| file_icon(path, is_dir, points * 2))
+            .or_insert_with(|| file_icon(path, false, points * 2))
             .clone()
     })
 }
@@ -171,13 +143,7 @@ pub fn set_appearance(dark: Option<bool>) {
     let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
     };
-    let appearance = dark.and_then(|dark| unsafe {
-        NSAppearance::appearanceNamed(if dark {
-            NSAppearanceNameDarkAqua
-        } else {
-            NSAppearanceNameAqua
-        })
-    });
+    let appearance = dark.and_then(aqua);
     objc2_app_kit::NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 

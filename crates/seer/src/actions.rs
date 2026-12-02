@@ -17,6 +17,7 @@ actions!(
         // File
         OpenFolder,
         OpenSelection,
+        QuickLook,
         NewFolder,
         Rename,
         RevealInFinder,
@@ -117,41 +118,16 @@ pub enum Needs {
     Transfers,
 }
 
-/// A View-menu sort that can carry a checkmark: every column the file list
-/// can sort by, in column order. The menu lists them all, so a sort whose
-/// header has folded at a narrow width can still be seen and chosen.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sort {
-    Name,
-    Video,
-    Audio,
-    Duration,
-    Size,
-    Modified,
-}
-
-impl Sort {
-    /// The View-menu entry for the list's sort key, if it has one.
-    pub fn of(key: SortKey) -> Option<Sort> {
-        match key {
-            SortKey::Name => Some(Sort::Name),
-            SortKey::Video => Some(Sort::Video),
-            SortKey::Audio => Some(Sort::Audio),
-            SortKey::Duration => Some(Sort::Duration),
-            SortKey::Size => Some(Sort::Size),
-            SortKey::Modified => Some(Sort::Modified),
-            SortKey::Kind => None,
-        }
-    }
-}
-
 /// A command that shows a checkmark when its state is on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Toggle {
     Sidebar,
     Inspector,
     HiddenFiles,
-    Sort(Sort),
+    /// A View-menu sort. The menu lists every column the file list can
+    /// sort by, so a sort whose header has folded at a narrow width can
+    /// still be seen and chosen. No entry sorts by kind.
+    Sort(SortKey),
 }
 
 /// The state commands depend on, gathered by the window (the workspace
@@ -187,8 +163,8 @@ pub struct Availability {
     pub sidebar: bool,
     pub inspector: bool,
     pub hidden_files: bool,
-    /// The list's sort, when it is one the View menu names.
-    pub sort: Option<Sort>,
+    /// The list's sort.
+    pub sort: Option<SortKey>,
 }
 
 impl Availability {
@@ -284,6 +260,27 @@ macro_rules! item {
     };
 }
 
+/// A table entry for a [`platform::Command`], under the label that
+/// platform gives it.
+macro_rules! cmd {
+    ($command:ident, $action:expr, $needs:expr $(, $check:expr)?) => {
+        item!(platform::label(C::$command), $action, Some(C::$command), $needs $(, $check)?)
+    };
+}
+
+/// A View-menu sort, checked while the list is sorted by `$key`.
+macro_rules! sort {
+    ($label:expr, $action:expr, $key:ident) => {
+        item!(
+            $label,
+            $action,
+            None,
+            Needs::Nothing,
+            Toggle::Sort(SortKey::$key)
+        )
+    };
+}
+
 /// Every command, grouped as the Mac menu bar shows them. The menu bar
 /// ([`menu_bar`]) and the "Main Menu" button on other desktops
 /// (`ui::command_menu_with`) are both built from this table, so they cannot
@@ -302,81 +299,32 @@ pub fn command_menus() -> Vec<CommandMenu> {
                 Entry::Separator,
                 Entry::Services,
                 Entry::Separator,
-                item!(platform::label(C::Hide), Hide, Some(C::Hide), N::Nothing),
-                item!(
-                    platform::label(C::HideOthers),
-                    HideOthers,
-                    Some(C::HideOthers),
-                    N::Nothing
-                ),
+                cmd!(Hide, Hide, N::Nothing),
+                cmd!(HideOthers, HideOthers, N::Nothing),
                 item!("Show All", ShowAll, None, N::Nothing),
                 Entry::Separator,
-                item!(platform::label(C::Quit), Quit, Some(C::Quit), N::Nothing),
+                cmd!(Quit, Quit, N::Nothing),
             ],
         });
     }
     let mut file = vec![
-        item!(
-            platform::label(C::GoToFolder),
-            OpenFolder,
-            Some(C::GoToFolder),
-            N::Nothing
-        ),
-        item!(
-            platform::label(C::NewFolder),
-            NewFolder,
-            Some(C::NewFolder),
-            N::Nothing
-        ),
-        item!(
-            platform::label(C::OpenSelection),
-            OpenSelection,
-            Some(C::OpenSelection),
-            N::Single
-        ),
+        cmd!(GoToFolder, OpenFolder, N::Nothing),
+        cmd!(NewFolder, NewFolder, N::Nothing),
+        cmd!(OpenSelection, OpenSelection, N::Single),
+        cmd!(QuickLook, QuickLook, N::Selection),
         Entry::Separator,
-        item!(
-            platform::label(C::Rename),
-            Rename,
-            Some(C::Rename),
-            N::Single
-        ),
-        item!(
-            platform::label(C::Reveal),
-            RevealInFinder,
-            Some(C::Reveal),
-            N::Local
-        ),
+        cmd!(Rename, Rename, N::Single),
+        cmd!(Reveal, RevealInFinder, N::Local),
         Entry::Separator,
-        item!(
-            platform::label(C::AnalyzeBitrate),
-            AnalyzeBitrate,
-            Some(C::AnalyzeBitrate),
-            N::SingleMedia
-        ),
-        item!(
-            platform::label(C::CleanUpStreamNames),
-            CleanUpStreamNames,
-            Some(C::CleanUpStreamNames),
-            N::CleanUp
-        ),
+        cmd!(AnalyzeBitrate, AnalyzeBitrate, N::SingleMedia),
+        cmd!(CleanUpStreamNames, CleanUpStreamNames, N::CleanUp),
         Entry::Separator,
-        item!(
-            platform::label(C::MoveToTrash),
-            MoveToTrash,
-            Some(C::MoveToTrash),
-            N::Selection
-        ),
+        cmd!(MoveToTrash, MoveToTrash, N::Selection),
     ];
     if !mac {
         // Quit lives in the app menu on the Mac; elsewhere it ends File.
         file.push(Entry::Separator);
-        file.push(item!(
-            platform::label(C::Quit),
-            Quit,
-            Some(C::Quit),
-            N::Nothing
-        ));
+        file.push(cmd!(Quit, Quit, N::Nothing));
     }
     menus.push(CommandMenu {
         name: "File",
@@ -385,163 +333,59 @@ pub fn command_menus() -> Vec<CommandMenu> {
     menus.push(CommandMenu {
         name: "Edit",
         entries: vec![
-            item!(platform::label(C::Copy), Copy, Some(C::Copy), N::Selection),
-            item!(
-                platform::label(C::Paste),
-                Paste,
-                Some(C::Paste),
-                N::Pasteboard
-            ),
-            item!(
-                platform::label(C::MoveItemHere),
-                MoveItemHere,
-                Some(C::MoveItemHere),
-                N::Pasteboard
-            ),
+            cmd!(Copy, Copy, N::Selection),
+            cmd!(Paste, Paste, N::Pasteboard),
+            cmd!(MoveItemHere, MoveItemHere, N::Pasteboard),
             Entry::Separator,
-            item!(
-                platform::label(C::SelectAll),
-                SelectAll,
-                Some(C::SelectAll),
-                N::Items
-            ),
-            item!(
-                platform::label(C::ClearSelection),
-                ClearSelection,
-                Some(C::ClearSelection),
-                N::Selection
-            ),
+            cmd!(SelectAll, SelectAll, N::Items),
+            cmd!(ClearSelection, ClearSelection, N::Selection),
             Entry::Separator,
-            item!(platform::label(C::Find), Find, Some(C::Find), N::Items),
+            cmd!(Find, Find, N::Items),
             Entry::Separator,
             // What a right-click shows, for the focused row or place. The
             // view that has focus handles it; elsewhere it is greyed out.
-            item!(
-                platform::label(C::ContextMenu),
-                ShowContextMenu,
-                Some(C::ContextMenu),
-                N::Nothing
-            ),
+            cmd!(ContextMenu, ShowContextMenu, N::Nothing),
         ],
     });
     menus.push(CommandMenu {
         name: "View",
         entries: vec![
-            item!(
-                platform::label(C::ToggleSidebar),
-                ToggleSidebar,
-                Some(C::ToggleSidebar),
-                N::Nothing,
-                Toggle::Sidebar
-            ),
-            item!(
-                platform::label(C::ToggleInspector),
+            cmd!(ToggleSidebar, ToggleSidebar, N::Nothing, Toggle::Sidebar),
+            cmd!(
                 ToggleInspector,
-                Some(C::ToggleInspector),
+                ToggleInspector,
                 N::Nothing,
                 Toggle::Inspector
             ),
             Entry::Separator,
-            item!(
-                "Sort by Name",
-                SortByName,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Name)
-            ),
-            item!(
-                "Sort by Video",
-                SortByVideo,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Video)
-            ),
-            item!(
-                "Sort by Audio",
-                SortByAudio,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Audio)
-            ),
-            item!(
-                "Sort by Duration",
-                SortByDuration,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Duration)
-            ),
-            item!(
-                "Sort by Size",
-                SortBySize,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Size)
-            ),
-            item!(
-                "Sort by Date Modified",
-                SortByModified,
-                None,
-                N::Nothing,
-                Toggle::Sort(Sort::Modified)
-            ),
+            sort!("Sort by Name", SortByName, Name),
+            sort!("Sort by Video", SortByVideo, Video),
+            sort!("Sort by Audio", SortByAudio, Audio),
+            sort!("Sort by Duration", SortByDuration, Duration),
+            sort!("Sort by Size", SortBySize, Size),
+            sort!("Sort by Date Modified", SortByModified, Modified),
             Entry::Separator,
-            item!(
-                platform::label(C::ToggleHiddenFiles),
+            cmd!(
                 ToggleHiddenFiles,
-                Some(C::ToggleHiddenFiles),
+                ToggleHiddenFiles,
                 N::Nothing,
                 Toggle::HiddenFiles
             ),
             Entry::Separator,
-            item!(
-                platform::label(C::ShowTransfers),
-                ShowTransfers,
-                Some(C::ShowTransfers),
-                N::Transfers
-            ),
+            cmd!(ShowTransfers, ShowTransfers, N::Transfers),
         ],
     });
     menus.push(CommandMenu {
         name: "Go",
         entries: vec![
-            item!(platform::label(C::GoBack), GoBack, Some(C::GoBack), N::Back),
-            item!(
-                platform::label(C::GoForward),
-                GoForward,
-                Some(C::GoForward),
-                N::Forward
-            ),
-            item!(
-                platform::label(C::GoToEnclosingFolder),
-                GoToEnclosingFolder,
-                Some(C::GoToEnclosingFolder),
-                N::Parent
-            ),
+            cmd!(GoBack, GoBack, N::Back),
+            cmd!(GoForward, GoForward, N::Forward),
+            cmd!(GoToEnclosingFolder, GoToEnclosingFolder, N::Parent),
             Entry::Separator,
-            item!(
-                platform::label(C::GoHome),
-                GoHome,
-                Some(C::GoHome),
-                N::Nothing
-            ),
-            item!(
-                platform::label(C::GoDesktop),
-                GoDesktop,
-                Some(C::GoDesktop),
-                N::Nothing
-            ),
-            item!(
-                platform::label(C::GoDocuments),
-                GoDocuments,
-                Some(C::GoDocuments),
-                N::Nothing
-            ),
-            item!(
-                platform::label(C::GoDownloads),
-                GoDownloads,
-                Some(C::GoDownloads),
-                N::Nothing
-            ),
+            cmd!(GoHome, GoHome, N::Nothing),
+            cmd!(GoDesktop, GoDesktop, N::Nothing),
+            cmd!(GoDocuments, GoDocuments, N::Nothing),
+            cmd!(GoDownloads, GoDownloads, N::Nothing),
             item!("Movies", GoMovies, None, N::Nothing),
             item!("Music", GoMusic, None, N::Nothing),
             item!("Pictures", GoPictures, None, N::Nothing),
@@ -551,12 +395,7 @@ pub fn command_menus() -> Vec<CommandMenu> {
         menus.push(CommandMenu {
             name: "Window",
             entries: vec![
-                item!(
-                    platform::label(C::Minimize),
-                    Minimize,
-                    Some(C::Minimize),
-                    N::Nothing
-                ),
+                cmd!(Minimize, Minimize, N::Nothing),
                 item!("Zoom", Zoom, None, N::Nothing),
             ],
         });
@@ -645,11 +484,7 @@ mod tests {
             .expect("in the command table")
     }
 
-    trait Allows {
-        fn allows_action(&self, action: &dyn Action) -> bool;
-    }
-
-    impl Allows for Availability {
+    impl Availability {
         fn allows_action(&self, action: &dyn Action) -> bool {
             self.allows(needs_of(action))
         }
@@ -709,18 +544,18 @@ mod tests {
     #[test]
     fn view_menu_offers_every_sort_with_one_checkmark() {
         let sorts = [
-            Sort::Name,
-            Sort::Video,
-            Sort::Audio,
-            Sort::Duration,
-            Sort::Size,
-            Sort::Modified,
+            SortKey::Name,
+            SortKey::Video,
+            SortKey::Audio,
+            SortKey::Duration,
+            SortKey::Size,
+            SortKey::Modified,
         ];
         let view = command_menus()
             .into_iter()
             .find(|menu| menu.name == "View")
             .expect("a View menu");
-        let listed: Vec<Sort> = view
+        let listed: Vec<SortKey> = view
             .entries
             .iter()
             .filter_map(|entry| match entry {

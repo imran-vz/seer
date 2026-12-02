@@ -80,14 +80,6 @@ impl Cache {
         )?;
         Ok(())
     }
-
-    pub fn clear(&self) -> Result<usize> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("cache lock poisoned"))?;
-        Ok(db.execute("DELETE FROM cache", [])?)
-    }
 }
 
 #[cfg(test)]
@@ -105,6 +97,5 @@ mod tests {
         assert_eq!(cache.get::<Vec<u32>>(path, "probe", "f2"), None);
         // Kinds are independent.
         assert_eq!(cache.get::<Vec<u32>>(path, "bitrate", "f1"), None);
-        assert_eq!(cache.clear().unwrap(), 1);
     }
 }

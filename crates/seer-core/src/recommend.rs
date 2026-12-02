@@ -13,39 +13,36 @@ use crate::probe::{MediaInfo, Stream, StreamKind};
 /// Audio is compared within a language, never across languages, so this
 /// cannot remove the only track someone understands.
 pub fn lower_quality(info: &MediaInfo) -> Vec<usize> {
-    let mut remove = Vec::new();
-
     let videos: Vec<&Stream> = info
         .streams_of(StreamKind::Video)
         .filter(|s| !s.flags.attached_picture)
         .collect();
-    if let Some(best) = videos.iter().max_by_key(|s| video_rank(s)) {
-        remove.extend(
-            videos
-                .iter()
-                .filter(|s| s.index != best.index)
-                .map(|s| s.index),
-        );
-    }
+    let mut remove = all_but_best(&videos, video_rank);
 
     let audio: Vec<&Stream> = info.streams_of(StreamKind::Audio).collect();
     for language in audio_languages(info).into_iter().map(Some).chain([None]) {
-        let group: Vec<&&Stream> = audio
+        let group: Vec<&Stream> = audio
             .iter()
+            .copied()
             .filter(|s| language_name(s) == language)
             .collect();
-        if let Some(best) = group.iter().max_by_key(|s| audio_rank(s)) {
-            remove.extend(
-                group
-                    .iter()
-                    .filter(|s| s.index != best.index)
-                    .map(|s| s.index),
-            );
-        }
+        remove.extend(all_but_best(&group, audio_rank));
     }
 
     remove.sort_unstable();
     remove
+}
+
+/// The indexes of every stream in `group` but the one that ranks highest.
+fn all_but_best<K: Ord>(group: &[&Stream], rank: impl Fn(&Stream) -> K) -> Vec<usize> {
+    let Some(best) = group.iter().max_by_key(|s| rank(s)) else {
+        return Vec::new();
+    };
+    group
+        .iter()
+        .filter(|s| s.index != best.index)
+        .map(|s| s.index)
+        .collect()
 }
 
 /// Bigger is better: picture size, then bit depth, then bit rate.
@@ -96,13 +93,6 @@ pub enum Evidence {
     FirstTrack,
 }
 
-impl Evidence {
-    /// True when the file itself states it, rather than us inferring it.
-    pub fn is_stated(self) -> bool {
-        matches!(self, Evidence::MarkedOriginal | Evidence::OthersAreDubs)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Original {
     /// Display name, e.g. "Tamil".
@@ -112,13 +102,18 @@ pub struct Original {
 
 /// Distinct languages of the audio tracks, in stream order, by display name.
 pub fn audio_languages(info: &MediaInfo) -> Vec<String> {
-    let mut languages: Vec<String> = Vec::new();
-    for name in info.streams_of(StreamKind::Audio).filter_map(language_name) {
-        if !languages.contains(&name) {
-            languages.push(name);
+    distinct(info.streams_of(StreamKind::Audio).filter_map(language_name))
+}
+
+/// `names` without repeats, in the order first given.
+fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for name in names {
+        if !seen.contains(&name) {
+            seen.push(name);
         }
     }
-    languages
+    seen
 }
 
 /// Best guess at the language the film was made in. `None` unless the file
@@ -144,16 +139,12 @@ pub fn original_language(info: &MediaInfo) -> Option<Original> {
         return Some(original);
     }
     // If dubs are flagged and exactly one language is free of them, that is it.
-    let mut undubbed: Vec<String> = Vec::new();
-    for name in tagged
-        .iter()
-        .filter(|s| !s.flags.dub)
-        .filter_map(|s| language_name(s))
-    {
-        if !undubbed.contains(&name) {
-            undubbed.push(name);
-        }
-    }
+    let mut undubbed = distinct(
+        tagged
+            .iter()
+            .filter(|s| !s.flags.dub)
+            .filter_map(|s| language_name(s)),
+    );
     if tagged.iter().any(|s| s.flags.dub) && undubbed.len() == 1 {
         return Some(Original {
             language: undubbed.remove(0),
@@ -184,33 +175,9 @@ fn language_name(stream: &Stream) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::StreamFlags;
 
     fn stream(index: usize, kind: StreamKind, codec: &str) -> Stream {
-        Stream {
-            index,
-            kind,
-            codec: codec.into(),
-            codec_description: None,
-            profile: None,
-            language: None,
-            title: None,
-            flags: StreamFlags::default(),
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
-            width: None,
-            height: None,
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
-            channels: None,
-            channel_layout: None,
-        }
+        Stream::new(index, kind, codec)
     }
 
     fn video(index: usize, width: u32, height: u32) -> Stream {
@@ -235,10 +202,8 @@ mod tests {
             container: "matroska".into(),
             container_description: "Matroska".into(),
             duration: 60.0,
-            bit_rate: 0,
-            tags: Vec::new(),
             streams,
-            chapters: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -312,7 +277,6 @@ mod tests {
         streams[2].flags.default = true;
         assert_eq!(guess(streams.clone()).evidence, Evidence::DefaultTrack);
         assert_eq!(guess(streams.clone()).language, "Tamil");
-        assert!(!Evidence::DefaultTrack.is_stated());
 
         // Dub flags outrank the default flag.
         streams[1].flags.dub = true;

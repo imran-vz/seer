@@ -138,15 +138,20 @@ impl Column {
     }
 }
 
+/// Each of `columns` with the space before it ([`Column::gap_after`]).
+fn spaced(columns: &[Column]) -> impl Iterator<Item = (Column, Pixels)> + '_ {
+    columns.iter().scan(None, |previous, &column| {
+        let gap = column.gap_after(*previous);
+        *previous = Some(column);
+        Some((column, gap))
+    })
+}
+
 /// Width `columns` take beside Name, gaps included.
 fn columns_width(columns: &[Column]) -> Pixels {
-    let mut previous = None;
-    let mut width = px(0.);
-    for &column in columns {
-        width += column.gap_after(previous) + column.width();
-        previous = Some(column);
-    }
-    width
+    spaced(columns).fold(px(0.), |width, (column, gap)| {
+        width + (gap + column.width())
+    })
 }
 
 /// Narrowest Name gets so that the essential columns stay: what the
@@ -327,7 +332,7 @@ impl Browser {
         let library = Library::global(cx);
         cx.observe(&library, |this: &mut Browser, _, cx| {
             // Probe results may move rows when the list is sorted by them.
-            if this.shown_sort().0.needs_media() {
+            if this.sort().0.needs_media() {
                 this.reorder(false, cx);
             }
             cx.notify();
@@ -418,7 +423,10 @@ impl Browser {
     /// video (where Video is never a column) shows as Name, A to Z. The
     /// choice itself is kept, see [`Browser::saved_sort`].
     pub fn sort(&self) -> (SortKey, bool) {
-        self.shown_sort()
+        match self.sort.0 == SortKey::Video && self.audio_folder() {
+            true => (SortKey::Name, true),
+            false => self.sort,
+        }
     }
 
     /// The order the person chose, to remember between launches. It can
@@ -440,21 +448,12 @@ impl Browser {
         has(Kind::Audio) && !has(Kind::Video)
     }
 
-    /// See [`Browser::sort`]: never a sort by a column the folder cannot
-    /// show at any width.
-    fn shown_sort(&self) -> (SortKey, bool) {
-        match self.sort.0 == SortKey::Video && self.audio_folder() {
-            true => (SortKey::Name, true),
-            false => self.sort,
-        }
-    }
-
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
     }
 
     /// Explains in the status bar why a command did nothing.
-    pub fn say(&mut self, notice: &'static str, cx: &mut Context<Self>) {
+    pub fn say(&mut self, notice: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.notice = Some(notice.into());
         cx.notify();
     }
@@ -474,6 +473,23 @@ impl Browser {
             .into_iter()
             .filter_map(|i| self.rows.get(i).cloned())
             .collect()
+    }
+
+    /// Opens the selected row the keyboard is on: a folder in this pane,
+    /// a file in its app. Opening several folders at once has no meaning
+    /// in one pane.
+    pub fn open_lead(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.lead.filter(|i| self.selected.contains(i)) {
+            self.open(index, cx);
+        }
+    }
+
+    /// The selected row the keyboard is on, else the first selected: what
+    /// Quick Look shows.
+    pub fn lead_selected(&self) -> Option<Entry> {
+        let lead = self.lead.filter(|i| self.selected.contains(i));
+        let index = lead.or_else(|| self.selected.iter().min().copied())?;
+        self.rows.get(index).cloned()
     }
 
     // Navigation
@@ -615,7 +631,7 @@ impl Browser {
 
     fn sort_rows(&mut self, cx: &App) {
         let library = self.library.read(cx);
-        let (key, ascending) = self.shown_sort();
+        let (key, ascending) = self.sort();
         fs::sort_with(&mut self.rows, key, ascending, |path| {
             library.info(path).map(|info| info.as_ref())
         });
@@ -677,7 +693,7 @@ impl Browser {
             self.say("There’s no video here to sort by.", cx);
             return;
         }
-        let (shown, ascending) = self.shown_sort();
+        let (shown, ascending) = self.sort();
         self.sort = if shown == key {
             (key, !ascending)
         } else {
@@ -814,50 +830,42 @@ impl Browser {
             0 | 1 => "Move Item Here".to_owned(),
             n => format!("Move {n} Items Here"),
         };
-        let reveal = platform::label(Command::Reveal);
+        let item = |label: SharedString, action: Box<dyn Action>, command: Command, off: bool| {
+            ui::menu_item(label, action, Some(command), off)
+        };
+        let cmd = |command: Command, action: Box<dyn Action>, off: bool| {
+            item(platform::label(command).into(), action, command, off)
+        };
+        let reveal = cmd(Command::Reveal, Box::new(RevealInFinder), on_device);
+        let paste = item(paste.into(), Box::new(Paste), Command::Paste, copied == 0);
+        let move_here = item(
+            move_here.into(),
+            Box::new(MoveItemHere),
+            Command::MoveItemHere,
+            copied == 0,
+        );
         let selection = self.selection();
         let Some(first) = selection.first() else {
+            let clean_up =
+                on_device || self.error.is_some() || !crate::cleanup::worth_reviewing(&self.all);
             return menu
-                .item(ui::menu_item(
-                    platform::label(Command::NewFolder),
-                    Box::new(NewFolder),
-                    Some(Command::NewFolder),
-                    false,
-                ))
+                .item(cmd(Command::NewFolder, Box::new(NewFolder), false))
                 .separator()
-                .item(ui::menu_item(
-                    paste,
-                    Box::new(Paste),
-                    Some(Command::Paste),
-                    copied == 0,
-                ))
-                .item(ui::menu_item(
-                    move_here,
-                    Box::new(MoveItemHere),
-                    Some(Command::MoveItemHere),
-                    copied == 0,
-                ))
+                .item(paste)
+                .item(move_here)
                 .separator()
-                .item(ui::menu_item(
-                    reveal,
-                    Box::new(RevealInFinder),
-                    Some(Command::Reveal),
-                    on_device,
-                ))
-                .item(ui::menu_item(
-                    platform::label(Command::CleanUpStreamNames),
+                .item(reveal)
+                .item(cmd(
+                    Command::CleanUpStreamNames,
                     Box::new(CleanUpStreamNames),
-                    Some(Command::CleanUpStreamNames),
-                    on_device
-                        || self.error.is_some()
-                        || !crate::cleanup::worth_reviewing(&self.all),
+                    clean_up,
                 ))
                 .separator()
                 .item(
-                    ui::menu_item(
-                        "Show Hidden Files",
+                    item(
+                        "Show Hidden Files".into(),
                         Box::new(ToggleHiddenFiles),
-                        Some(Command::ToggleHiddenFiles),
+                        Command::ToggleHiddenFiles,
                         false,
                     )
                     .checked(self.show_hidden),
@@ -869,58 +877,32 @@ impl Browser {
             1 => "Copy".to_owned(),
             n => format!("Copy {n} Items"),
         };
-        menu.item(ui::menu_item(
-            platform::label(Command::OpenSelection),
+        let delete = match on_device {
+            true => "Delete…",
+            false => platform::label(Command::MoveToTrash),
+        };
+        menu.item(cmd(
+            Command::OpenSelection,
             Box::new(OpenSelection),
-            Some(Command::OpenSelection),
             !single,
         ))
         .separator()
-        .item(ui::menu_item(
-            copy,
-            Box::new(Copy),
-            Some(Command::Copy),
-            false,
-        ))
-        .item(ui::menu_item(
-            paste,
-            Box::new(Paste),
-            Some(Command::Paste),
-            copied == 0,
-        ))
-        .item(ui::menu_item(
-            move_here,
-            Box::new(MoveItemHere),
-            Some(Command::MoveItemHere),
-            copied == 0,
-        ))
+        .item(item(copy.into(), Box::new(Copy), Command::Copy, false))
+        .item(paste)
+        .item(move_here)
         .separator()
-        .item(ui::menu_item(
-            platform::label(Command::Rename),
-            Box::new(Rename),
-            Some(Command::Rename),
-            !single,
-        ))
-        .item(ui::menu_item(
-            reveal,
-            Box::new(RevealInFinder),
-            Some(Command::Reveal),
-            on_device,
-        ))
-        .item(ui::menu_item(
-            platform::label(Command::AnalyzeBitrate),
+        .item(cmd(Command::Rename, Box::new(Rename), !single))
+        .item(reveal)
+        .item(cmd(
+            Command::AnalyzeBitrate,
             Box::new(AnalyzeBitrate),
-            Some(Command::AnalyzeBitrate),
             !media,
         ))
         .separator()
-        .item(ui::menu_item(
-            match on_device {
-                true => "Delete…",
-                false => platform::label(Command::MoveToTrash),
-            },
+        .item(item(
+            delete.into(),
             Box::new(MoveToTrash),
-            Some(Command::MoveToTrash),
+            Command::MoveToTrash,
             false,
         ))
     }
@@ -973,8 +955,16 @@ impl Browser {
         cx.notify();
     }
 
+    /// Selects only the first row, or the last.
+    pub fn select_end(&mut self, last: bool, cx: &mut Context<Self>) {
+        if !self.rows.is_empty() && self.renaming.is_none() {
+            let index = if last { self.rows.len() - 1 } else { 0 };
+            self.select_only(index, cx);
+        }
+    }
+
     /// Moves the lead row by `delta`, optionally growing the selection.
-    fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+    pub fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         if self.rows.is_empty() || self.renaming.is_some() {
             return;
         }
@@ -998,8 +988,7 @@ impl Browser {
         if entry.is_dir() {
             self.navigate(entry.path.clone(), cx);
         } else if mtp::is_device_path(&entry.path) {
-            self.notice = Some("Copy it to this computer to open it.".into());
-            cx.notify();
+            self.say("Copy it to this computer to open it.", cx);
         } else {
             cx.open_with_system(&entry.path);
         }
@@ -1057,47 +1046,39 @@ impl Browser {
             .iter()
             .max()
             .map(|i| i + 1 - self.selected.len());
-        if mtp::is_device_path(&self.dir) {
-            // A device has no trash, so this one asks first.
+        let on_device = mtp::is_device_path(&self.dir);
+        let trash = platform::trash();
+        // A device has no trash, so a delete there asks first.
+        let answer = on_device.then(|| {
             let what = match paths.as_slice() {
                 [only] => format!("“{}”", folder_name(only)),
                 many => format!("{} items", many.len()),
             };
-            let answer = window.prompt(
+            window.prompt(
                 PromptLevel::Warning,
                 &format!("Delete {what} from the device?"),
-                Some(&format!(
-                    "A device has no {}. This can’t be undone.",
-                    platform::trash()
-                )),
+                Some(&format!("A device has no {trash}. This can’t be undone.")),
                 &["Delete", "Cancel"],
                 cx,
-            );
-            cx.spawn(async move |this, cx| {
-                if answer.await != Ok(0) {
-                    return;
-                }
-                let result = cx
-                    .background_spawn(async move {
-                        mtp::delete(&paths, &std::sync::atomic::AtomicBool::new(false))
-                    })
-                    .await;
-                this.update(cx, |this, cx| {
-                    this.notice = result.err().map(|e| format!("{e:#}").into());
-                    this.set_selection(HashSet::new(), next, cx);
-                    this.reload(cx);
-                })
-                .ok();
-            })
-            .detach();
-            return;
-        }
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { fs::trash(&paths) }).await;
+            if let Some(answer) = answer
+                && answer.await != Ok(0)
+            {
+                return;
+            }
+            let result = cx
+                .background_spawn(async move {
+                    match on_device {
+                        true => mtp::delete(&paths).map_err(|e| format!("{e:#}")),
+                        false => fs::trash(&paths)
+                            .map_err(|e| format!("Nothing was moved to the {trash}. {e}")),
+                    }
+                })
+                .await;
             this.update(cx, |this, cx| {
-                this.notice = result
-                    .err()
-                    .map(|e| format!("Nothing was moved to the {}. {e}", platform::trash()).into());
+                this.notice = result.err().map(Into::into);
                 this.set_selection(HashSet::new(), next, cx);
                 this.reload(cx);
             })
@@ -1168,10 +1149,15 @@ impl Browser {
             .unwrap_or_default();
         let target = path.with_file_name(name);
         let on_device = mtp::is_device_path(path);
-        let taken = match on_device {
-            true => self.all.iter().any(|e| e.name.eq_ignore_ascii_case(name)),
-            false => target.exists(),
-        };
+        // A change of capitals only is the same item on a disk that
+        // ignores case, as the Mac's does; Finder allows it, and so does
+        // `rename`.
+        let recased = name.to_lowercase() == old.to_lowercase();
+        let taken = !recased
+            && match on_device {
+                true => self.all.iter().any(|e| e.name.eq_ignore_ascii_case(name)),
+                false => target.exists(),
+            };
         if name.contains('/') || name.contains(':') {
             self.notice =
                 Some(format!("“{old}” was not renamed. Names can’t contain “/” or “:”.").into());
@@ -1181,33 +1167,46 @@ impl Browser {
             );
         } else {
             let (from, to, name) = (path.to_owned(), target.clone(), name.to_owned());
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_spawn(async move {
-                        match on_device {
-                            true => mtp::rename(&from, &name).map_err(|e| format!("{e:#}")),
-                            false => std::fs::rename(&from, &to).map_err(|e| e.to_string()),
-                        }
-                    })
-                    .await;
-                this.update(cx, |this, cx| {
-                    match result {
-                        Ok(()) => {
-                            this.notice = None;
-                            this.reselect = Some(target);
-                            this.reload(cx);
-                        }
-                        Err(message) => {
-                            this.notice = Some(format!("“{old}” was not renamed. {message}").into())
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+            let rename = move || match on_device {
+                true => mtp::rename(&from, &name).map_err(|e| format!("{e:#}")),
+                false => std::fs::rename(&from, &to).map_err(|e| e.to_string()),
+            };
+            let failed = format!("“{old}” was not renamed.");
+            self.change_then_select(rename, target, false, failed, cx);
         }
         cx.notify();
+    }
+
+    /// Makes `change` off the main thread, then selects `select` once the
+    /// folder is listed again, and starts renaming it when `rename` is set.
+    /// On failure the notice says `failed` and why.
+    fn change_then_select(
+        &mut self,
+        change: impl FnOnce() -> Result<(), String> + Send + 'static,
+        select: PathBuf,
+        rename: bool,
+        failed: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { change() }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.notice = None;
+                        if rename {
+                            this.rename_when_listed = Some(select.clone());
+                        }
+                        this.reselect = Some(select);
+                        this.reload(cx);
+                    }
+                    Err(message) => this.notice = Some(format!("{failed} {message}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Creates "untitled folder" here and starts renaming it.
@@ -1224,33 +1223,13 @@ impl Browser {
             n += 1;
         }
         let path = self.dir.join(name);
-        cx.spawn(async move |this, cx| {
-            let made = path.clone();
-            let result = cx
-                .background_spawn(async move {
-                    match on_device {
-                        true => mtp::create_dir(&made).map_err(|e| format!("{e:#}")),
-                        false => std::fs::create_dir(&made).map_err(|e| explain(&e)),
-                    }
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.notice = None;
-                        this.reselect = Some(path.clone());
-                        this.rename_when_listed = Some(path);
-                        this.reload(cx);
-                    }
-                    Err(message) => {
-                        this.notice = Some(format!("The folder was not created. {message}").into())
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let made = path.clone();
+        let create = move || match on_device {
+            true => mtp::create_dir(&made).map_err(|e| format!("{e:#}")),
+            false => std::fs::create_dir(&made).map_err(|e| explain(&e)),
+        };
+        let failed = "The folder was not created.".to_owned();
+        self.change_then_select(create, path, true, failed, cx);
     }
 
     // Copying and moving
@@ -1271,8 +1250,10 @@ impl Browser {
                 Some(keys) => format!("press {keys}"),
                 None => "choose Copy".to_owned(),
             };
-            self.notice = Some(format!("Nothing to paste. Select items and {how} first.").into());
-            cx.notify();
+            self.say(
+                format!("Nothing to paste. Select items and {how} first."),
+                cx,
+            );
             return;
         }
         self.receive(sources, mode, cx);
@@ -1292,7 +1273,7 @@ impl Browser {
     /// [`fit_columns`].
     fn fit_columns(&self, width: Pixels) -> (Pixels, Vec<Column>) {
         let wanted = self.name_wanted.unwrap_or(size::NAME_MIN);
-        let sorted = Column::for_sort(self.shown_sort().0);
+        let sorted = Column::for_sort(self.sort().0);
         fit_columns(width, wanted, self.audio_folder(), sorted)
     }
 
@@ -1345,23 +1326,12 @@ impl Browser {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx).clone();
-        let (key, ascending) = self.shown_sort();
+        let (key, ascending) = self.sort();
         // Every title sorts and fills on hover; the fill reaches past the
         // text by its padding, so the text stays aligned with the cells below.
         let title = |id: &'static str, label: &'static str, numeric: bool, sort: SortKey| {
             let sorted = sort == key;
-            let arrow = || {
-                sorted.then(|| {
-                    ui::icon(
-                        match ascending {
-                            true => IconName::ChevronUp,
-                            false => IconName::ChevronDown,
-                        },
-                        t.secondary_label,
-                    )
-                    .size(size::ICON_SMALL)
-                })
-            };
+            let arrow = || sorted.then(|| sort_arrow(ascending, &t));
             let group: SharedString = format!("header-{id}").into();
             let hover = t.fill_hover;
             div()
@@ -1392,13 +1362,8 @@ impl Browser {
                         .when(!numeric, |this| this.children(arrow())),
                 )
         };
-        let mut previous = None;
-        let cells: Vec<_> = self
-            .visible
-            .iter()
-            .map(|&column| {
-                let gap = column.gap_after(previous);
-                previous = Some(column);
+        let cells: Vec<_> = spaced(&self.visible)
+            .map(|(column, gap)| {
                 title(
                     column.title(),
                     column.title(),
@@ -1494,12 +1459,8 @@ impl Browser {
                     .collect();
                 let is_lead = lead == Some(index);
 
-                let mut previous = None;
-                let cells: Vec<_> = columns
-                    .iter()
-                    .map(|&column| {
-                        let gap = column.gap_after(previous);
-                        previous = Some(column);
+                let cells: Vec<_> = spaced(&columns)
+                    .map(|(column, gap)| {
                         let cell = div()
                             .flex_none()
                             .w(column.width())
@@ -1607,7 +1568,7 @@ impl Browser {
                                         .gap(size::GAP)
                                         // Seer's own glyph for the kind, the
                                         // same on every OS (decision 56).
-                                        .child(ui::kind_glyph_in(
+                                        .child(ui::kind_glyph(
                                             glyph(entry),
                                             selected.then_some(strong),
                                             cx,
@@ -1652,7 +1613,7 @@ impl Browser {
         let bytes: u64 = self.selection().iter().map(|e| e.size).sum();
         let summary = status_summary(self.rows.len(), self.selected.len(), bytes, self.filtered());
         // A sort whose column has folded is still named, with its direction.
-        let (key, ascending) = self.shown_sort();
+        let (key, ascending) = self.sort();
         let cue = sort_cue(key, &self.visible)
             .filter(|_| !self.rows.is_empty())
             .map(|label| {
@@ -1663,17 +1624,7 @@ impl Browser {
                     .flex_shrink(1.)
                     .min_w_0()
                     .child(div().min_w_0().truncate().child(format!(" · {label}")))
-                    .child(
-                        ui::icon(
-                            match ascending {
-                                true => IconName::ChevronUp,
-                                false => IconName::ChevronDown,
-                            },
-                            t.secondary_label,
-                        )
-                        .size(size::ICON_SMALL)
-                        .flex_none(),
-                    )
+                    .child(sort_arrow(ascending, &t).flex_none())
             });
         div()
             .flex()
@@ -1708,10 +1659,7 @@ impl Browser {
                     .children(self.notice.clone()),
             )
             .when(jobs > 0, |this| {
-                let label = match jobs {
-                    1 => "1 job running".to_owned(),
-                    n => format!("{n} jobs running"),
-                };
+                let label = format!("{} running", format::count(jobs, "job"));
                 this.child(div().flex_none().child(label))
             })
             .when_some(activity, |this, (activity, unresolved)| {
@@ -1873,16 +1821,8 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, false, cx)))
             .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.step(-1, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.step(1, true, cx)))
-            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| {
-                if !this.rows.is_empty() && this.renaming.is_none() {
-                    this.select_only(0, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &MoveToLast, _, cx| {
-                if !this.rows.is_empty() && this.renaming.is_none() {
-                    this.select_only(this.rows.len() - 1, cx);
-                }
-            }))
+            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.select_end(false, cx)))
+            .on_action(cx.listener(|this, _: &MoveToLast, _, cx| this.select_end(true, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 let all = (0..this.rows.len()).collect();
                 this.set_selection(all, this.lead, cx);
@@ -1906,22 +1846,11 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 this.show_context_menu(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenSelection, _, cx| {
-                // Opening several folders at once has no meaning in one pane.
-                if let Some(index) = this.lead.filter(|i| this.selected.contains(i)) {
-                    this.open(index, cx);
-                }
-            }))
+            .on_action(cx.listener(|this, _: &OpenSelection, _, cx| this.open_lead(cx)))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| {
                 if mtp::is_device_path(&this.dir) {
-                    this.notice = Some(
-                        format!(
-                            "{} can’t show what is on a device.",
-                            platform::file_manager()
-                        )
-                        .into(),
-                    );
-                    cx.notify();
+                    let manager = platform::file_manager();
+                    this.say(format!("{manager} can’t show what is on a device."), cx);
                     return;
                 }
                 match this.selection().first() {
@@ -2083,27 +2012,20 @@ fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
             // Its notice has gone, but the receipt is kept until it is
             // dismissed: a quiet way back to it stays (S4-5).
             .or_else(|| devices.receipt().map(|_| Activity::Receipt)),
-        [only] => {
-            let fraction = only.progress.fraction();
-            let label = match only.progress.cancelled() {
-                true => "Stopping…".to_owned(),
-                false => format!("{} · {}", only.action, format::percent(fraction)),
-            };
-            Some(Activity::Running {
-                label: label.into(),
-                fraction,
-            })
-        }
-        many => {
+        running => {
             let fraction =
-                many.iter().map(|t| t.progress.fraction()).sum::<f32>() / many.len() as f32;
-            Some(Activity::Running {
-                label: format!(
+                running.iter().map(|t| t.progress.fraction()).sum::<f32>() / running.len() as f32;
+            let label = match running {
+                [only] if only.progress.cancelled() => "Stopping…".to_owned(),
+                [only] => format!("{} · {}", only.action, format::percent(fraction)),
+                many => format!(
                     "{} · {}",
                     format::count(many.len(), "transfer"),
                     format::percent(fraction)
-                )
-                .into(),
+                ),
+            };
+            Some(Activity::Running {
+                label: label.into(),
                 fraction,
             })
         }
@@ -2274,15 +2196,17 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
     // The card's own padding is inside its width.
     let width = size::POPOVER_WIDTH.min(window.viewport_size().width - size::SHEET_GUTTER * 2.)
         - size::PANE_PADDING * 2.;
-    let small = move |color: Hsla| {
-        div()
-            .text_size(text::SMALL)
-            .line_height(text::SMALL_LINE)
-            .text_color(color)
-            .font_features(theme::tabular())
-    };
 
-    let mut blocks: Vec<AnyElement> = Vec::new();
+    // A block's title: the transfer, or how one ended.
+    let title = |text: SharedString| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(text)
+    };
+    let mut blocks = Vec::new();
     {
         let state = devices.read(cx);
         for transfer in state.transfers() {
@@ -2294,17 +2218,10 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                 .flex()
                 .items_center()
                 .gap(size::GAP)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(match stopping {
-                            true => "Stopping…".into(),
-                            false => transfer.label.clone(),
-                        }),
-                )
+                .child(title(match stopping {
+                    true => "Stopping…".into(),
+                    false => transfer.label.clone(),
+                }))
                 .child(
                     ui::Button::new(
                         ("stop", id),
@@ -2325,10 +2242,15 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                 .gap(size::GAP_SMALL)
                 .child(ui::progress_bar(transfer.progress.fraction(), cx))
                 .child(small(t.secondary_label).child(transfer_summary(&detail)));
-            blocks.push(
-                transfer_block(id, header, body, &transfer.progress, &detail, &t, cx)
-                    .into_any_element(),
-            );
+            blocks.push(transfer_block(
+                id,
+                header,
+                body,
+                &transfer.progress,
+                &detail,
+                &t,
+                cx,
+            ));
         }
         for finished in state.finished().collect::<Vec<_>>().into_iter().rev() {
             let detail = finished.progress.detail();
@@ -2345,18 +2267,11 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                 .items_center()
                 .gap(size::GAP_SMALL)
                 .children(glyph.map(|glyph| ui::icon(glyph, mark).flex_none()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(finished.summary.clone()),
-                )
+                .child(title(finished.summary.clone()))
                 // A stop or a failure stays until it is put away here. A
                 // success goes from the status bar by itself, but its
                 // receipt stays behind "Last Transfer" until put away too.
-                .child({
+                .child(
                     div().flex_none().child(
                         ui::Button::new(("dismiss", id), "Dismiss")
                             .small()
@@ -2367,21 +2282,18 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                                 });
                                 popover.after_dismiss(emptied, window, cx);
                             }),
-                    )
-                });
+                    ),
+                );
             let body = small(t.secondary_label).child(transfer_summary(&detail));
-            blocks.push(
-                transfer_block(
-                    finished.id,
-                    header,
-                    body,
-                    &finished.progress,
-                    &detail,
-                    &t,
-                    cx,
-                )
-                .into_any_element(),
-            );
+            blocks.push(transfer_block(
+                id,
+                header,
+                body,
+                &finished.progress,
+                &detail,
+                &t,
+                cx,
+            ));
         }
     }
 
@@ -2539,13 +2451,6 @@ fn transfer_row(
     let fraction = match item.bytes_total {
         0 => 0.,
         total => item.bytes_done as f32 / total as f32,
-    };
-    let small = |color: Hsla| {
-        div()
-            .text_size(text::SMALL)
-            .line_height(text::SMALL_LINE)
-            .text_color(color)
-            .font_features(theme::tabular())
     };
     div()
         .id(index)
@@ -2782,6 +2687,25 @@ fn explain(error: &std::io::Error) -> String {
     }
 }
 
+/// The chevron beside the sort: up for ascending, down for descending.
+fn sort_arrow(ascending: bool, t: &Theme) -> gpui_kit::component::Icon {
+    let glyph = match ascending {
+        true => IconName::ChevronUp,
+        false => IconName::ChevronDown,
+    };
+    ui::icon(glyph, t.secondary_label).size(size::ICON_SMALL)
+}
+
+/// Small text in `color`, with figures that line up, for the transfer
+/// popover's lines.
+fn small(color: Hsla) -> Div {
+    div()
+        .text_size(text::SMALL)
+        .line_height(text::SMALL_LINE)
+        .text_color(color)
+        .font_features(theme::tabular())
+}
+
 /// Name shown for a folder in the title bar and sidebar.
 pub fn folder_name(path: &Path) -> String {
     path.file_name()
@@ -2814,40 +2738,18 @@ mod tests {
 
     fn stream(kind: StreamKind, codec: &str) -> Stream {
         Stream {
-            index: 0,
-            kind,
-            codec: codec.into(),
-            codec_description: None,
-            profile: None,
-            language: None,
-            title: None,
-            flags: Default::default(),
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
             width: Some(1920),
             height: Some(1080),
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
             channels: Some(2),
-            channel_layout: None,
+            ..Stream::new(0, kind, codec)
         }
     }
 
     fn ready(streams: Vec<Stream>) -> Probe {
         Probe::Ready(Arc::new(MediaInfo {
-            container: String::new(),
-            container_description: String::new(),
             duration: 187.,
-            bit_rate: 0,
-            tags: Vec::new(),
             streams,
-            chapters: Vec::new(),
+            ..Default::default()
         }))
     }
 
@@ -3231,8 +3133,6 @@ mod tests {
     fn finished_transfers_drop_the_of() {
         let detail = |bytes_done, bytes_total, files_done, files_total| Detail {
             name: String::new(),
-            file_done: 0,
-            file_size: 0,
             files_done,
             files_total,
             bytes_done,

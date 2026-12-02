@@ -476,6 +476,32 @@ dialog.zoom button {
   </div>
 </section>
 
+<section id="quick-look">
+  <div class="wrap">
+    <div class="head">
+      <p class="label">Quick Look <kbd>Space</kbd></p>
+      <div>
+        <h2>Press Space to see what's inside.</h2>
+        <p class="intro">Quick Look fills the window with the selected file and follows the arrow keys through the folder. Video and audio play with a scrubber, PDFs show every page, and images open at full size. Code gets line numbers and syntax colours, and Markdown reads rendered or as plain text. For a Matroska or AVI file macOS can't play, Seer decodes nine stills from across the file instead.</p>
+      </div>
+    </div>
+    <div class="pair body-indent">
+      <figure>
+        <div class="shot"><button class="zoom-btn" type="button" data-zoom>
+          <div class="crop" style="--x:48;--y:48;--w:2264;--h:1344"><img src="{{img:mac-dark-quick-look-video}}" width="2360" height="1440" loading="lazy" alt="Quick Look playing Overlook 02.mp4, a 24-second 720p HEVC video of a fractal, paused at 9 seconds. A teal scrubber runs under the picture, and an Open with IINA button sits at the bottom right."></div>
+        </button></div>
+        <figcaption>Video plays in Seer's own window, using the Mac's hardware decoder.</figcaption>
+      </figure>
+      <figure>
+        <div class="shot"><button class="zoom-btn" type="button" data-zoom>
+          <div class="crop" style="--x:48;--y:48;--w:2264;--h:1344"><img src="{{img:mac-light-quick-look-markdown}}" width="2360" height="1440" loading="lazy" alt="Quick Look showing Delivery Notes.md rendered: a heading, a table of three masters with their video and audio, a checklist with two items done, a quote and a TOML code block. A Rendered and Text switch is at the top right."></div>
+        </button></div>
+        <figcaption>Markdown, rendered. Switch to Text to see its source.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
 <section id="cleanup">
   <div class="wrap">
     <div class="head">
@@ -530,7 +556,7 @@ dialog.zoom button {
     <div class="split body-indent">
       <div class="copy">
         <h3>Nothing is overwritten</h3>
-        <p>Copy and paste between folders, or drag rows onto a folder or a sidebar place. If a name is taken, the new item arrives as "name 2". A running transfer sits in the status bar; click it for each file's progress and a Stop button.</p>
+        <p>Copy and paste between folders, or drag rows onto a folder or a sidebar place. If a name is taken, the new item arrives as "name 2". On the same APFS disk a copy is a clone, so a folder of 5,000 files takes about 40 ms. To another disk Seer copies several files at once, and beats Finder's own tools there too. A running transfer sits in the status bar; click it for each file's progress and a Stop button.</p>
         <h3>Your phone, in the sidebar</h3>
         <p>An Android phone plugged in by USB in File Transfer mode shows up under Locations. Browse it and copy in both directions. Seer speaks MTP itself, so there's no Android File Transfer to install.</p>
       </div>
@@ -553,7 +579,7 @@ dialog.zoom button {
       <dt>File names</dt>
       <dd>For a video, Seer works out <code>Title (Year).mkv</code> or <code>Show S01E02.mkv</code> from a messy release name, offline. You can also ask Anthropic, OpenAI or OpenRouter with your own API key. The key stays in the Keychain, and only the name and a few facts about the file are sent, never the media.</dd>
       <dt>Keyboard</dt>
-      <dd>Finder's keys and selection rules: arrows, Shift to extend, <kbd>⌘↓</kbd> to open, <kbd>⌘↑</kbd> to go up, Return to rename. Every command is also in the menu bar.</dd>
+      <dd>Finder's keys and selection rules: arrows, Shift to extend, Space for Quick Look, <kbd>⌘↓</kbd> to open, <kbd>⌘↑</kbd> to go up, Return to rename. Every command is also in the menu bar.</dd>
       <dt>Appearance</dt>
       <dd>Seer follows the system's light or dark appearance and your accent colour. Teal always means video and amber always means audio, whatever the accent.</dd>
       <dt>Memory</dt>
@@ -677,6 +703,7 @@ dialog.zoom button {
           <li><span>Move the selection</span><span><kbd>↑</kbd><kbd>↓</kbd></span></li>
           <li><span>Extend the selection</span><span><kbd>⇧↑</kbd><kbd>⇧↓</kbd></span></li>
           <li><span>Open</span><span><kbd>⌘↓</kbd><kbd>⌘O</kbd></span></li>
+          <li><span>Quick Look</span><span><kbd>Space</kbd><kbd>⌘Y</kbd></span></li>
           <li><span>Enclosing folder</span><span><kbd>⌘↑</kbd></span></li>
           <li><span>Back and forward</span><span><kbd>⌘[</kbd><kbd>⌘]</kbd></span></li>
           <li><span>Go to folder</span><span><kbd>⇧⌘G</kbd></span></li>

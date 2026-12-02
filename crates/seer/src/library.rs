@@ -81,8 +81,7 @@ impl Global for GlobalLibrary {}
 
 impl Library {
     pub fn init(cx: &mut App) {
-        let cache = dirs::data_dir()
-            .map(|dir| dir.join("Seer").join("cache.sqlite"))
+        let cache = crate::state::data_file("cache.sqlite")
             .and_then(|file| {
                 Cache::open(&file)
                     .inspect_err(|e| log::warn!("cache: {e:#}"))

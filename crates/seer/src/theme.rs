@@ -155,6 +155,24 @@ pub mod size {
     pub const SHEET_WIDTH_COMPACT: Pixels = px(420.);
     pub const SHEET_GUTTER: Pixels = px(24.);
     pub const SHEET_MAX_HEIGHT: Pixels = px(560.);
+    /// The widest a filling sheet (the preview) grows; past this the window
+    /// shows around it.
+    pub const SHEET_FILL_MAX: Pixels = px(1280.);
+    /// Space between a previewed picture or page and the next.
+    pub const PREVIEW_PAGE_GAP: Pixels = px(12.);
+    /// Height of the preview's transport bar under a video, and of the
+    /// scrubber track in it.
+    pub const PREVIEW_TRANSPORT: Pixels = px(36.);
+    pub const PREVIEW_SCRUBBER: Pixels = px(4.);
+    /// The Rendered / Text switch over a Markdown preview.
+    pub const PREVIEW_MODE_SWITCH: Pixels = px(160.);
+    /// Below this width, video stills sit two to a row instead of three.
+    pub const PREVIEW_STILLS_NARROW: Pixels = px(640.);
+    /// Side of the picture shown for audio: its cover art or its glyph.
+    pub const PREVIEW_ARTWORK: Pixels = px(240.);
+    /// Side of the system icon shown for a folder or a file with no
+    /// preview of its own.
+    pub const PREVIEW_ICON: Pixels = px(128.);
     /// Popovers and tooltips.
     pub const POPOVER_WIDTH: Pixels = px(340.);
     pub const TOOLTIP_MAX_WIDTH: Pixels = px(280.);
@@ -188,6 +206,9 @@ pub mod text {
     pub const SMALL_LINE: Pixels = px(SCALE.small_line);
     pub const CAPTION: Pixels = px(SCALE.caption);
     pub const CAPTION_LINE: Pixels = px(SCALE.caption_line);
+    /// Previewed code and plain text, in `platform::mono_font`.
+    pub const CODE: Pixels = px(SCALE.small + 1.);
+    pub const CODE_LINE: Pixels = px(SCALE.small_line + 3.);
 
     /// gpui-kit sizes its controls and menus in rems and sets body text at
     /// 0.875rem. This rem makes that `BODY` (13pt), its extra-small text
@@ -203,6 +224,8 @@ pub mod motion {
     pub const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
     /// How long a finished job's summary stays in the status bar.
     pub const NOTICE: Duration = Duration::from_secs(4);
+    /// How far audio plays between redraws of its playhead and time.
+    pub const PLAYHEAD_STEP: Duration = Duration::from_millis(50);
 }
 
 /// The UI font family of the OS this binary is built for: the system font
@@ -233,7 +256,7 @@ pub fn font_in_use() -> SharedString {
 
 /// Resolves the presented OS's UI font against what is installed.
 fn resolve_font(cx: &App) -> SharedString {
-    let wanted = platform::chrome().fonts;
+    let wanted = platform::fonts(platform::os());
     // Names starting with "." are the system's own aliases, always there.
     if let Some(alias) = wanted.iter().find(|name| name.starts_with('.')) {
         return SharedString::new_static(alias);
@@ -340,11 +363,32 @@ pub struct Theme {
     pub data_audio: Hsla,
     pub data_audio_fill: Hsla,
 
+    // Previewed code only: the colours of its syntax (`seer_core::highlight`),
+    // Xcode's defaults moved until each reads at 4.5:1 on `surface_content`.
+    // The file's content, never chrome. In `CODE_INKS` order; read them
+    // through `Theme::code`.
+    code_inks: [Hsla; 6],
+
     /// Ink of overlay shadows.
     pub shadow: Hsla,
 }
 
 impl Global for Theme {}
+
+impl Theme {
+    /// The colour of a run of previewed code.
+    pub fn code(&self, token: seer_core::highlight::Token) -> Hsla {
+        use seer_core::highlight::Token;
+        self.code_inks[match token {
+            Token::Keyword | Token::Heading => 0,
+            Token::String => 1,
+            Token::Comment => 2,
+            Token::Number | Token::Constant => 3,
+            Token::Function => 4,
+            Token::Type => 5,
+        }]
+    }
+}
 
 /// Resolves the theme for `appearance`, installs it, and maps gpui-kit's
 /// colours (fields, popovers, menus, scroll bars) from it, so kit controls
@@ -354,7 +398,7 @@ pub fn apply(appearance: WindowAppearance, window: Option<&mut Window>, cx: &mut
     let mut t = Theme::resolve(appearance);
     t.font = resolve_font(cx);
     FONT_IN_USE.set(t.font.clone());
-    if platform::chrome().scale != SCALE {
+    if platform::scale(platform::os()) != SCALE {
         // Text sizes are constants of the build target, so a simulated
         // layout keeps them (DESIGN.md, Platforms).
         log::debug!(
@@ -482,6 +526,9 @@ impl Theme {
         };
 
         let surface_content = hex(CONTENT.0, CONTENT.1);
+        let code_inks = CODE_INKS.map(|(light, dark_value)| {
+            readable_on(hex(light, dark_value), &[surface_content], dark)
+        });
         let translucent = platform::chrome().translucent_sidebar;
         let surface_window = hex(0xF2F2F0, 0x161617).opacity(if translucent { 0.94 } else { 1. });
 
@@ -605,6 +652,8 @@ impl Theme {
             data_audio: hex(0xA86B0B, 0xE0A33E),
             data_audio_fill: hex(0xA86B0B, 0xE0A33E).opacity(if dark { 0.20 } else { 0.14 }),
 
+            code_inks,
+
             shadow: hsla(0., 0., 0., if dark { 0.40 } else { 0.14 }),
         }
     }
@@ -616,6 +665,17 @@ pub const READABLE: f32 = 4.5;
 /// Lowest contrast for a mark that is not text: the focus ring, a
 /// control's edge (WCAG 1.4.11).
 pub const NON_TEXT: f32 = 3.0;
+
+/// Syntax colours in light and dark, before `readable_on` settles them:
+/// keyword, string, comment, number, function, type.
+const CODE_INKS: [(u32, u32); 6] = [
+    (0x9B2393, 0xFF7AB2),
+    (0xC41A16, 0xFC6A5D),
+    (0x5D6C79, 0x8A99A6),
+    (0x1C00CF, 0xD9C97C),
+    (0x326D74, 0x67B7A4),
+    (0x0B4F79, 0x5DD8FF),
+];
 
 /// `surface_content` in light and dark.
 const CONTENT: (u32, u32) = (0xFFFFFF, 0x1C1C1E);
@@ -687,60 +747,39 @@ pub fn legible_fill(fill: Hsla) -> Hsla {
         return fill;
     }
     // Darken for white ink, up to 0.2 of lightness; then lighten for black.
-    for step in 1..=20 {
-        let darker = Hsla {
-            l: (fill.l - step as f32 * 0.01).max(0.),
-            ..fill
-        };
-        if contrast(white(), darker) >= FILL_TARGET {
-            return darker;
-        }
-    }
-    for step in 1..=40 {
-        let lighter = Hsla {
-            l: (fill.l + step as f32 * 0.01).min(1.),
-            ..fill
-        };
-        if contrast(black(), lighter) >= FILL_TARGET {
-            return lighter;
-        }
-    }
-    fill
+    let shade = |step: i32| Hsla {
+        l: (fill.l + step as f32 * 0.01).clamp(0., 1.),
+        ..fill
+    };
+    (1..=20)
+        .map(|step| shade(-step))
+        .find(|&darker| contrast(white(), darker) >= FILL_TARGET)
+        .or_else(|| {
+            (1..=40)
+                .map(shade)
+                .find(|&lighter| contrast(black(), lighter) >= FILL_TARGET)
+        })
+        .unwrap_or(fill)
 }
 
 /// The focus ring: the accent's hue, moved in lightness (darker in light
 /// mode, lighter in dark) until it reaches `NON_TEXT` against every surface
 /// it can sit next to. Opaque, so a grey (Graphite) accent still shows.
 pub fn ring_on(accent: Hsla, surfaces: &[Hsla], dark: bool) -> Hsla {
-    let accent = Hsla { a: 1., ..accent };
-    let worst = |c: Hsla| {
-        surfaces
-            .iter()
-            .map(|&s| contrast(c, Hsla { a: 1., ..s }))
-            .fold(f32::MAX, f32::min)
-    };
-    let target = NON_TEXT + 0.1;
-    for step in 0..=60 {
-        let by = step as f32 * 0.01;
-        let candidate = Hsla {
-            l: if dark {
-                (accent.l + by).min(1.)
-            } else {
-                (accent.l - by).max(0.)
-            },
-            ..accent
-        };
-        if worst(candidate) >= target {
-            return candidate;
-        }
-    }
-    accent
+    settle(accent, surfaces, dark, NON_TEXT + 0.1)
 }
 
 /// `ink`, moved in lightness (lighter in dark mode, darker in light) as
 /// little as needed to read at `READABLE` on every opaque fill in `fills`.
 /// Keeps the hue, so a red stays red.
 pub fn readable_on(ink: Hsla, fills: &[Hsla], dark: bool) -> Hsla {
+    settle(ink, fills, dark, READABLE + 0.05)
+}
+
+/// `ink`, opaque and moved in lightness (lighter in dark mode, darker in
+/// light) as little as needed to reach `target` against every one of
+/// `fills`, read as opaque. Unchanged if no step of lightness reaches it.
+fn settle(ink: Hsla, fills: &[Hsla], dark: bool, target: f32) -> Hsla {
     let ink = Hsla { a: 1., ..ink };
     let worst = |c: Hsla| {
         fills
@@ -748,7 +787,6 @@ pub fn readable_on(ink: Hsla, fills: &[Hsla], dark: bool) -> Hsla {
             .map(|&f| contrast(c, Hsla { a: 1., ..f }))
             .fold(f32::MAX, f32::min)
     };
-    let target = READABLE + 0.05;
     for step in 0..=60 {
         let by = step as f32 * 0.01;
         let candidate = Hsla {
@@ -776,14 +814,11 @@ pub fn ink_on(fill: Hsla) -> (Hsla, Hsla) {
     } else {
         black()
     };
-    let mut secondary = primary;
-    for step in 1..=30 {
-        let candidate = mix(primary, fill, step as f32 / 100.);
-        if contrast(candidate, fill) < READABLE + 0.1 {
-            break;
-        }
-        secondary = candidate;
-    }
+    let secondary = (1..=30)
+        .map(|step| mix(primary, fill, step as f32 / 100.))
+        .take_while(|&candidate| contrast(candidate, fill) >= READABLE + 0.1)
+        .last()
+        .unwrap_or(primary);
     (primary, secondary)
 }
 
@@ -989,5 +1024,18 @@ mod tests {
         }
         // The audio hue is a mark, not text, in light: 3:1 is its floor.
         assert!(contrast(rgb(0xA86B0B).into(), rgb(0xF7F7F5).into()) >= 3.0);
+    }
+
+    #[test]
+    fn code_colours_read_on_the_code_surface() {
+        for dark in [false, true] {
+            let surface: Hsla = rgb(if dark { CONTENT.1 } else { CONTENT.0 }).into();
+            for (light, dark_value) in CODE_INKS {
+                let ink = rgb(if dark { dark_value } else { light }).into();
+                let settled = readable_on(ink, &[surface], dark);
+                let r = contrast(settled, surface);
+                assert!(r >= READABLE, "{light:06X}/{dark_value:06X}: {r}");
+            }
+        }
     }
 }

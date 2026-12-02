@@ -17,7 +17,6 @@ use mtp_rs::mtp::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -52,7 +51,7 @@ struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -62,19 +61,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub fn devices() -> Vec<Device> {
     let found = MtpDevice::list_devices().unwrap_or_default();
     let mut state = lock(&STATE);
-    state.known = name_all(found);
-    let names: Vec<&String> = state.known.iter().map(|(name, _)| name).collect();
-    let gone: Vec<String> = state
-        .sessions
-        .keys()
-        .filter(|name| !names.contains(name))
-        .cloned()
-        .collect();
-    for name in gone {
-        state.sessions.remove(&name);
-    }
-    state
-        .known
+    let State { known, sessions } = &mut *state;
+    *known = name_all(found);
+    sessions.retain(|name, _| known.iter().any(|(k, _)| k == name));
+    known
         .iter()
         .map(|(name, _)| Device {
             name: name.clone(),
@@ -291,10 +281,7 @@ fn handle(
     let parent_handle = handle(device, session, storage, top, parent)?;
     list(device, session, storage, parent, parent_handle)?;
     let found = lock(&session.handles).get(path).copied();
-    match found {
-        Some(handle) => Ok(Some(handle)),
-        None => bail!("It is no longer on the device."),
-    }
+    found.map(Some).context("It is no longer on the device.")
 }
 
 /// Lists one folder and remembers the handles of what is in it.
@@ -402,10 +389,7 @@ pub(crate) fn entry(dir: &Path, object: &ObjectInfo) -> Entry {
     let kind = if object.is_folder() {
         Kind::Folder
     } else {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(Kind::from_extension)
-            .unwrap_or(Kind::Other)
+        Kind::of_file(&path)
     };
     Entry {
         hidden: object.filename.starts_with('.'),
@@ -476,25 +460,18 @@ pub fn rename(path: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 /// Deletes files and folders for good; a device has no Trash. Stops at the
-/// first failure or when `cancel` is set.
-pub fn delete(paths: &[PathBuf], cancel: &AtomicBool) -> anyhow::Result<()> {
+/// first failure.
+pub fn delete(paths: &[PathBuf]) -> anyhow::Result<()> {
     for path in paths {
         let target = place(path)?;
         let handle = target.handle.context("A storage can’t be deleted.")?;
-        delete_tree(&target, handle, cancel)
+        delete_tree(&target, handle)
             .with_context(|| format!("“{}” was not deleted", target.name()))?;
     }
     Ok(())
 }
 
-pub(crate) fn delete_tree(
-    target: &Place,
-    handle: ObjectHandle,
-    cancel: &AtomicBool,
-) -> anyhow::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        bail!("Cancelled.");
-    }
+fn delete_tree(target: &Place, handle: ObjectHandle) -> anyhow::Result<()> {
     // Most devices delete a folder with everything in it. Those that refuse
     // get it emptied first.
     let first = block_on(target.storage.delete(handle));
@@ -504,7 +481,7 @@ pub(crate) fn delete_tree(
             _ => return Err(target.fail(error)),
         };
         for child in children {
-            delete_tree(target, child.handle, cancel)?;
+            delete_tree(target, child.handle)?;
         }
         block_on(target.storage.delete(handle)).map_err(|e| target.fail(e))?;
     }
@@ -596,7 +573,6 @@ mod tests {
     #[test]
     fn creates_renames_and_deletes() {
         let phone = Phone::new("Edit");
-        let cancel = AtomicBool::new(false);
 
         create_dir(&phone.top.join("Albums")).unwrap();
         assert!(phone.dir.path().join("Albums").is_dir());
@@ -606,7 +582,7 @@ mod tests {
         assert!(!phone.dir.path().join("Albums").exists());
 
         std::fs::write(phone.dir.path().join("Music/a.mp3"), b"a").unwrap();
-        delete(&[phone.top.join("Music")], &cancel).unwrap();
+        delete(&[phone.top.join("Music")]).unwrap();
         assert!(!phone.dir.path().join("Music").exists());
         assert!(list_dir(&phone.top).unwrap().is_empty());
     }

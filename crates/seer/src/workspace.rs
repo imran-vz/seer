@@ -8,6 +8,7 @@ use crate::devices::{Devices, Dragged};
 use crate::inspector::{Inspector, InspectorEvent};
 use crate::native;
 use crate::platform::{self, Command, MenuPlacement, Side};
+use crate::preview::{Preview, PreviewEvent};
 use crate::state::Saved;
 use crate::theme::{self, Theme, size, text};
 use crate::ui::{self, Tip as _};
@@ -214,6 +215,8 @@ pub struct Workspace {
     search: Entity<InputState>,
     /// The folder-wide stream name review, while its sheet is open.
     cleanup: Option<Entity<Cleanup>>,
+    /// Quick Look, while it is open.
+    preview: Option<Entity<Preview>>,
     devices: Entity<Devices>,
     /// Keeps Locations in step with disks being connected and ejected.
     _volumes: Option<(notify::RecommendedWatcher, Task<()>)>,
@@ -275,6 +278,16 @@ pub struct Workspace {
     menu_checks: Option<Availability>,
 }
 
+/// How each sort is saved between launches. Any other, or an unknown name,
+/// is saved and read back as Name.
+const SORT_NAMES: [(SortKey, &str); 5] = [
+    (SortKey::Size, "size"),
+    (SortKey::Modified, "modified"),
+    (SortKey::Duration, "duration"),
+    (SortKey::Video, "video"),
+    (SortKey::Audio, "audio"),
+];
+
 impl Workspace {
     pub fn new(saved: &Saved, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let folder = saved
@@ -283,14 +296,10 @@ impl Workspace {
             .filter(|f| f.is_dir() || mtp::is_device_path(f))
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let sort = match saved.sort.as_str() {
-            "size" => SortKey::Size,
-            "modified" => SortKey::Modified,
-            "duration" => SortKey::Duration,
-            "video" => SortKey::Video,
-            "audio" => SortKey::Audio,
-            _ => SortKey::Name,
-        };
+        let sort = SORT_NAMES
+            .iter()
+            .find(|(_, name)| *name == saved.sort)
+            .map_or(SortKey::Name, |(key, _)| *key);
         let browser =
             cx.new(|cx| Browser::new(folder, (sort, saved.ascending), saved.show_hidden, cx));
         let inspector = cx.new(|cx| Inspector::new(window, cx));
@@ -335,15 +344,31 @@ impl Workspace {
             match event {
                 BrowserEvent::SelectionChanged => {
                     let selection = browser.read(cx).selection();
-                    this.selected = selection.len();
-                    this.single_media = match selection.as_slice() {
+                    let single_media = match selection.as_slice() {
                         [one] => one.kind.is_probeable(),
                         _ => false,
                     };
+                    // The commands on offer depend on these, so a change
+                    // re-renders; moving from one file to the next doesn't.
+                    if (this.selected, this.single_media) != (selection.len(), single_media) {
+                        this.selected = selection.len();
+                        this.single_media = single_media;
+                        cx.notify();
+                    }
                     this.inspector
                         .update(cx, |inspector, cx| inspector.show(selection, cx));
+                    // Quick Look follows the arrows through the list.
+                    if let Some(preview) = this.preview.clone() {
+                        match browser.read(cx).lead_selected() {
+                            Some(entry) => {
+                                preview.update(cx, |preview, cx| preview.show(entry, window, cx))
+                            }
+                            None => this.close_preview(window, cx),
+                        }
+                    }
                 }
                 BrowserEvent::Navigated => {
+                    this.close_preview(window, cx);
                     let dir = browser.read(cx).dir().to_owned();
                     window.set_window_title(&folder_name(&dir));
                     this.inspector.update(cx, |inspector, cx| {
@@ -436,6 +461,7 @@ impl Workspace {
             inspector,
             search,
             cleanup: None,
+            preview: None,
             devices,
             _volumes: watch_volumes(cx),
             last_local: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
@@ -469,7 +495,7 @@ impl Workspace {
 
     /// Whether a modal sheet is open; the window underneath stays put.
     fn modal(&self) -> bool {
-        self.cleanup.is_some() || self.about
+        self.cleanup.is_some() || self.about || self.preview.is_some()
     }
 
     /// Notes where keyboard focus is, to return it there when the sheet or
@@ -534,7 +560,7 @@ impl Workspace {
             inspector: panes.inspector.is_some(),
             hidden_files: browser.show_hidden(),
             // The order on screen, which the View menu checks.
-            sort: Sort::of(browser.sort().0),
+            sort: Some(browser.sort().0),
         }
     }
 
@@ -596,10 +622,15 @@ impl Workspace {
     /// to the columns of the folder shown. The one place that decides; the
     /// saved choices are not touched.
     fn panes(&self, viewport: Pixels, cx: &App) -> Panes {
+        self.fit_with(viewport, self.sidebar_visible, cx)
+    }
+
+    /// [`Workspace::panes`], with the sidebar asked for or not.
+    fn fit_with(&self, viewport: Pixels, sidebar: bool, cx: &App) -> Panes {
         fit(
             viewport,
             self.comfort(cx),
-            self.sidebar_visible.then_some(self.sidebar_wanted()),
+            sidebar.then_some(self.sidebar_wanted()),
             self.inspector_visible
                 .then_some((self.inspector_width, size::INSPECTOR.0)),
         )
@@ -619,15 +650,7 @@ impl Workspace {
     /// Whether the sidebar would be docked beside whatever else is open, if
     /// it were asked for.
     fn sidebar_docks(&self, viewport: Pixels, cx: &App) -> bool {
-        fit(
-            viewport,
-            self.comfort(cx),
-            Some(self.sidebar_wanted()),
-            self.inspector_visible
-                .then_some((self.inspector_width, size::INSPECTOR.0)),
-        )
-        .sidebar
-        .is_some()
+        self.fit_with(viewport, true, cx).sidebar.is_some()
     }
 
     /// Opens the sidebar over the list, for a window too narrow to dock it
@@ -799,15 +822,11 @@ impl Workspace {
             sidebar_visible: self.sidebar_visible,
             inspector_visible: self.inspector_visible,
             show_hidden: browser.show_hidden(),
-            sort: match sort {
-                SortKey::Size => "size",
-                SortKey::Modified => "modified",
-                SortKey::Duration => "duration",
-                SortKey::Video => "video",
-                SortKey::Audio => "audio",
-                SortKey::Name | SortKey::Kind => "name",
-            }
-            .into(),
+            sort: SORT_NAMES
+                .iter()
+                .find(|(key, _)| *key == sort)
+                .map_or("name", |(_, name)| name)
+                .into(),
             ascending,
             window: frame.map(|b| {
                 [
@@ -875,6 +894,43 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Space: shows the selected file at the size of the window, or closes
+    /// the preview when it is open.
+    fn quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.close_preview(window, cx);
+            return;
+        }
+        let Some(entry) = self.browser.read(cx).lead_selected() else {
+            return;
+        };
+        if self.modal() {
+            return;
+        }
+        self.close_places(false, window, cx);
+        self.remember_focus(window, cx);
+        let preview = cx.new(|cx| Preview::new(entry, window, cx));
+        cx.subscribe_in(&preview, window, |this, _, event, window, cx| match event {
+            PreviewEvent::Close => this.close_preview(window, cx),
+            PreviewEvent::Open => {
+                this.close_preview(window, cx);
+                this.browser.update(cx, |browser, cx| browser.open_lead(cx));
+            }
+        })
+        .detach();
+        preview.read(cx).focus_handle(cx).focus(window, cx);
+        self.preview = Some(preview);
+        cx.notify();
+    }
+
+    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take() {
+            preview.update(cx, |preview, cx| preview.let_go(window, cx));
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     /// Opens the About sheet: the name, version and what Seer is for.
     fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
@@ -897,7 +953,10 @@ impl Workspace {
 
     fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
-        let (dismiss, confirm) = (this.clone(), this);
+        let close = move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| this.close_about(window, cx))
+                .ok();
+        };
         ui::Sheet::new("about", APP.name)
             .status(APP.description)
             // Seer's mark, the bit-rate trace, beside its name.
@@ -908,16 +967,8 @@ impl Workspace {
                     .child(format!("Version {} · {}", APP.version, APP.meaning)),
             )
             .focus(&self.about_focus)
-            .on_dismiss(move |window, cx| {
-                dismiss
-                    .update(cx, |this, cx| this.close_about(window, cx))
-                    .ok();
-            })
-            .on_confirm(move |window, cx| {
-                confirm
-                    .update(cx, |this, cx| this.close_about(window, cx))
-                    .ok();
-            })
+            .on_dismiss(close.clone())
+            .on_confirm(close)
             .button(
                 ui::Button::new("close-about", "Done")
                     .primary()
@@ -1357,6 +1408,30 @@ impl Workspace {
         .detach();
     }
 
+    /// The titlebar toggle for a side pane, filled while it shows.
+    fn pane_button(&self, pane: Pane, shown: bool, cx: &mut Context<Self>) -> ui::IconButton {
+        let (id, glyph, command, name) = match pane {
+            Pane::Sidebar => (
+                "sidebar",
+                IconName::PanelLeft,
+                Command::ToggleSidebar,
+                "Sidebar",
+            ),
+            Pane::Inspector => (
+                "inspector",
+                IconName::PanelRight,
+                Command::ToggleInspector,
+                "Inspector",
+            ),
+        };
+        let tip = format!("{} {name}", if shown { "Hide" } else { "Show" });
+        ui::IconButton::new(id, glyph, tip)
+            .command(command)
+            .accessible_label(name)
+            .pressed(shown)
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle(pane, window, cx)))
+    }
+
     /// One strip across the window. Leading, right after the window
     /// controls and fixed there whether the sidebar is open or not: the
     /// main menu where the OS has no menu bar and puts it first, then
@@ -1373,7 +1448,7 @@ impl Workspace {
     ///
     /// Room is given up in this order as the strip tightens: Clean Up drops
     /// its label, search narrows, then search becomes a button that opens
-    /// the field; the breadcrumb takes what is left, and `drag_min` of bare
+    /// the field; the breadcrumb takes what is left, and `size::DRAG_MIN` of bare
     /// strip is always kept for moving the window.
     fn render_titlebar(
         &self,
@@ -1417,7 +1492,7 @@ impl Workspace {
             None => cluster_end + size::GAP,
         };
         // The list's controls sit between GAP on either side.
-        let room = viewport - trailing_box - crumbs_start - size::GAP * 2. - chrome.drag_min;
+        let room = viewport - trailing_box - crumbs_start - size::GAP * 2. - size::DRAG_MIN;
         let clean_up_label = "Clean Up…";
         let labelled = size::BUTTON_PADDING * 2.
             + size::ICON
@@ -1549,18 +1624,6 @@ impl Workspace {
         };
 
         let sidebar_shown = panes.sidebar.is_some() || self.places_overlay;
-        let (sidebar_tip, inspector_tip) = (
-            if sidebar_shown {
-                "Hide Sidebar"
-            } else {
-                "Show Sidebar"
-            },
-            if panes.inspector.is_some() {
-                "Hide Inspector"
-            } else {
-                "Show Inspector"
-            },
-        );
 
         let controls = drag_region()
             .absolute()
@@ -1579,15 +1642,7 @@ impl Workspace {
                     .items_center()
                     .gap(size::GAP_TINY)
                     .when(menu_leading, |this| this.child(self.main_menu(false, cx)))
-                    .child(
-                        ui::IconButton::new("sidebar", IconName::PanelLeft, sidebar_tip)
-                            .command(Command::ToggleSidebar)
-                            .accessible_label("Sidebar")
-                            .pressed(sidebar_shown)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle(Pane::Sidebar, window, cx)
-                            })),
-                    )
+                    .child(self.pane_button(Pane::Sidebar, sidebar_shown, cx))
                     .child(
                         ui::IconButton::new(
                             "back",
@@ -1642,15 +1697,7 @@ impl Workspace {
                     .gap(size::GAP_TINY)
                     .w(trailing_box)
                     .pr(chrome.trailing)
-                    .child(
-                        ui::IconButton::new("inspector", IconName::PanelRight, inspector_tip)
-                            .command(Command::ToggleInspector)
-                            .accessible_label("Inspector")
-                            .pressed(panes.inspector.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle(Pane::Inspector, window, cx)
-                            })),
-                    )
+                    .child(self.pane_button(Pane::Inspector, panes.inspector.is_some(), cx))
                     .when(menu_trailing, |this| this.child(self.main_menu(true, cx)))
                     // Seer's controls end; the window's begin.
                     .when(separator, |this| {
@@ -1715,7 +1762,7 @@ impl Workspace {
                 .map_or(Availability::EVERYTHING, |workspace| {
                     workspace.read(cx).availability(window, cx)
                 });
-            ui::command_menu_with(menu, Some(list.clone()), availability, window, cx)
+            ui::command_menu_with(menu, list.clone(), availability, window, cx)
         };
         match at_end {
             true => button.menu_from_end(build).into_any_element(),
@@ -1829,6 +1876,35 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ShowMainMenu, window, cx| this.show_main_menu(window, cx)),
             )
+            .when(
+                can.allows(Needs::Selection) || self.preview.is_some(),
+                |this| {
+                    this.on_action(
+                        cx.listener(|this, _: &QuickLook, window, cx| this.quick_look(window, cx)),
+                    )
+                },
+            )
+            // While Quick Look is open the arrows move through the list
+            // under it.
+            .when(self.preview.is_some(), |this| {
+                let step = |delta: isize| {
+                    move |this: &mut Self, cx: &mut Context<Self>| {
+                        this.browser
+                            .update(cx, |browser, cx| browser.step(delta, false, cx))
+                    }
+                };
+                let (up, down) = (step(-1), step(1));
+                this.on_action(cx.listener(move |this, _: &MoveUp, _, cx| up(this, cx)))
+                    .on_action(cx.listener(move |this, _: &MoveDown, _, cx| down(this, cx)))
+                    .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| {
+                        this.browser
+                            .update(cx, |browser, cx| browser.select_end(false, cx))
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveToLast, _, cx| {
+                        this.browser
+                            .update(cx, |browser, cx| browser.select_end(true, cx))
+                    }))
+            })
             .when(can.allows(Needs::CleanUp), |this| {
                 this.on_action(cx.listener(|this, _: &CleanUpStreamNames, window, cx| {
                     this.clean_up_names(window, cx)
@@ -1911,6 +1987,7 @@ impl Render for Workspace {
             // Last, so their scrim covers the whole window, titlebar included.
             .children(self.cleanup.clone())
             .children(about)
+            .children(self.preview.clone())
     }
 }
 

@@ -317,51 +317,52 @@ impl Inspector {
                 div()
                     .flex()
                     .flex_col()
-                    .child(ui::field_with_rail(
+                    .child(self.field(
                         "Model",
                         ui::text_field(&self.model_field, window, cx).small(),
-                        self.rail(),
                         cx,
                     ))
-                    .child(ui::field_with_rail(
+                    .child(self.field(
                         "API key",
                         ui::text_field(&self.key_field, window, cx).small(),
-                        self.rail(),
                         cx,
                     ))
-                    .child(ui::field_with_rail(
-                        "",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(size::GAP_SMALL)
-                            .child(note(detail, cx))
-                            .when_some(missing, |this, missing| {
-                                this.child(note(missing, cx).text_color(Theme::of(cx).orange))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(size::GAP)
-                                    .pt(size::GAP_SMALL)
-                                    .child(ui::Button::new("cancel-ai", "Cancel").small().on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.asking = Asking::Idle;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(
-                                        ui::Button::new("save-ai", "Save and Ask")
-                                            .small()
-                                            .primary()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_setup_and_ask(window, cx)
-                                            })),
-                                    ),
-                            ),
-                        self.rail(),
-                        cx,
-                    )),
+                    .child(
+                        self.field(
+                            "",
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(size::GAP_SMALL)
+                                .child(note(detail, cx))
+                                .when_some(missing, |this, missing| {
+                                    this.child(note(missing, cx).text_color(Theme::of(cx).orange))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(size::GAP)
+                                        .pt(size::GAP_SMALL)
+                                        .child(
+                                            ui::Button::new("cancel-ai", "Cancel")
+                                                .small()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.asking = Asking::Idle;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            ui::Button::new("save-ai", "Save and Ask")
+                                                .small()
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_setup_and_ask(window, cx)
+                                                })),
+                                        ),
+                                ),
+                            cx,
+                        ),
+                    ),
             )
     }
 
@@ -411,38 +412,45 @@ impl Inspector {
                 .ghost()
                 .on_click(cx.listener(|this, _, window, cx| this.open_setup(window, cx)))
         };
-        let proposal = |name: String, buttons: Div| {
+        // A line, and the buttons that act on it below.
+        let proposal = |head: AnyElement, buttons: Div| {
             div()
                 .flex()
                 .flex_col()
                 .gap(size::GAP_SMALL)
-                .child(div().text_color(t.label).child(name))
+                .child(head)
                 .child(buttons.flex().gap(size::GAP))
+        };
+        let name_line = |name: &String| {
+            div()
+                .text_color(t.label)
+                .child(name.clone())
+                .into_any_element()
         };
 
         let offline = naming::suggest(&entry.name);
         let idle = matches!(self.asking, Asking::Idle);
         let mut body = section("Naming", first, cx);
         body = match &offline {
-            Some(name) => body.child(ui::field_with_rail(
-                "Suggested",
-                proposal(
-                    name.clone(),
-                    div()
-                        .child(rename("rename-offline", name.clone(), cx))
-                        .when(idle, |this| this.child(ask("Ask AI", cx))),
+            Some(name) => body.child(
+                self.field(
+                    "Suggested",
+                    proposal(
+                        name_line(name),
+                        div()
+                            .child(rename("rename-offline", name.clone(), cx))
+                            .when(idle, |this| this.child(ask("Ask AI", cx))),
+                    ),
+                    cx,
                 ),
-                self.rail(),
-                cx,
-            )),
+            ),
             // Nothing to suggest: one row, with the way to ask at its end.
-            None if idle => body.child(ui::field_with_rail(
+            None if idle => body.child(self.field(
                 "Name",
                 with_controls("Already tidy", [ask("Ask AI", cx).into_any_element()]),
-                self.rail(),
                 cx,
             )),
-            None => body.child(ui::field_with_rail("Name", "Already tidy", self.rail(), cx)),
+            None => body.child(self.field("Name", "Already tidy", cx)),
         };
 
         body = match &self.asking {
@@ -452,42 +460,27 @@ impl Inspector {
                     .pt(size::GAP_SMALL)
                     .child(self.render_setup(window, cx)),
             ),
-            Asking::Waiting => body.child(ui::field_with_rail(
-                service,
-                note("Asking…", cx),
-                self.rail(),
-                cx,
-            )),
-            Asking::Answered(name) if *name == entry.name => body.child(ui::field_with_rail(
-                service,
-                with_controls(
-                    note("Would keep the current name", cx),
-                    [settings(cx).into_any_element()],
-                ),
-                self.rail(),
-                cx,
-            )),
-            Asking::Answered(name) if offline.as_ref() == Some(name) => {
-                body.child(ui::field_with_rail(
+            Asking::Waiting => body.child(self.field(service, note("Asking…", cx), cx)),
+            Asking::Answered(name) if *name == entry.name || offline.as_ref() == Some(name) => {
+                let answer = match *name == entry.name {
+                    true => "Would keep the current name",
+                    false => "Suggests the same name",
+                };
+                body.child(self.field(
                     service,
-                    with_controls(
-                        note("Suggests the same name", cx),
-                        [settings(cx).into_any_element()],
-                    ),
-                    self.rail(),
+                    with_controls(note(answer, cx), [settings(cx).into_any_element()]),
                     cx,
                 ))
             }
             Asking::Answered(name) => body.child(
-                ui::field_with_rail(
+                self.field(
                     service,
                     proposal(
-                        name.clone(),
+                        name_line(name),
                         div()
                             .child(rename("rename-ai", name.clone(), cx))
                             .child(settings(cx)),
                     ),
-                    self.rail(),
                     cx,
                 )
                 .id("ai-answer")
@@ -496,23 +489,18 @@ impl Inspector {
                     None,
                 ),
             ),
-            Asking::Failed(message) => body.child(ui::field_with_rail(
-                service,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(size::GAP_SMALL)
-                    .child(note(message.clone(), cx).text_color(t.red))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(size::GAP)
-                            .child(ask("Try Again", cx))
-                            .child(settings(cx)),
+            Asking::Failed(message) => body.child(
+                self.field(
+                    service,
+                    proposal(
+                        note(message.clone(), cx)
+                            .text_color(t.red)
+                            .into_any_element(),
+                        div().child(ask("Try Again", cx)).child(settings(cx)),
                     ),
-                self.rail(),
-                cx,
-            )),
+                    cx,
+                ),
+            ),
         };
         Some(body)
     }
@@ -606,6 +594,11 @@ impl Inspector {
     /// `size::FIELD_LABEL_NARROW` below `size::INSPECTOR_NARROW`.
     fn rail(&self) -> Pixels {
         ui::field_rail(self.width())
+    }
+
+    /// An inspector row (`ui::field_with_rail`) with the pane's label column.
+    fn field(&self, label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
+        ui::field_with_rail(label, value, self.rail(), cx)
     }
 
     /// Room for a field's value: the pane less its padding, the label
@@ -752,7 +745,7 @@ impl Inspector {
                     window,
                 ) <= room
             };
-            ui::field_with_rail(
+            self.field(
                 "Where",
                 with_controls(
                     div()
@@ -762,34 +755,18 @@ impl Inspector {
                         .tip(full, None),
                     [reveal.into_any_element(), copy.into_any_element()],
                 ),
-                self.rail(),
                 cx,
             )
         });
         section("File", first, cx)
             .when_some(info, |this, info| {
-                this.child(ui::field_with_rail(
-                    "Container",
-                    container_name(&info.container_description),
-                    self.rail(),
-                    cx,
-                ))
+                this.child(self.field("Container", container_name(&info.container_description), cx))
             })
             .when(!entry.is_dir(), |this| {
-                this.child(ui::field_with_rail(
-                    "Size",
-                    exact_size(entry.size),
-                    self.rail(),
-                    cx,
-                ))
+                this.child(self.field("Size", exact_size(entry.size), cx))
             })
             .when_some(entry.modified, |this, time| {
-                this.child(ui::field_with_rail(
-                    "Modified",
-                    format::date(time),
-                    self.rail(),
-                    cx,
-                ))
+                this.child(self.field("Modified", format::date(time), cx))
             })
             .children(where_row)
     }
@@ -799,18 +776,12 @@ impl Inspector {
         let (technical, shown): (Vec<_>, Vec<_>) =
             info.tags.iter().partition(|(key, _)| is_technical(key));
         let tag = |(key, value): &(String, String), cx: &App| {
-            ui::field_with_rail(
-                tag_label(key),
-                div().line_clamp(4).child(value.clone()),
-                self.rail(),
-                cx,
-            )
+            self.field(tag_label(key), div().line_clamp(4).child(value.clone()), cx)
         };
         let disclosure = (!technical.is_empty()).then(|| {
             let label = match (self.all_tags, technical.len()) {
                 (true, _) => "Hide technical tags".to_owned(),
-                (false, 1) => "Show 1 technical tag".to_owned(),
-                (false, n) => format!("Show {n} technical tags"),
+                (false, n) => format!("Show {}", format::count(n, "technical tag")),
             };
             // The chevron sits on the pane's edge, like a disclosure triangle.
             div().flex().ml(-size::BUTTON_PADDING_SMALL).child(
@@ -965,10 +936,10 @@ impl Inspector {
             _ => {
                 let label = match unwanted.len() {
                     0 => "Remove Streams".to_owned(),
-                    1 => "Remove 1 Stream".to_owned(),
-                    n => format!("Remove {n} Streams"),
+                    n => format!("Remove {}", format::count(n, "Stream")),
                 };
                 let enabled = !unwanted.is_empty() && keeps_something;
+                let remove = unwanted.clone();
                 let failed = match prune {
                     Some(Prune::Failed(message)) => Some(message),
                     _ => None,
@@ -1002,7 +973,10 @@ impl Inspector {
                                 .destructive()
                                 .disabled(!enabled)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let remove: Vec<usize> = this.unwanted.drain().collect();
+                                    // Only what is shown as marked: never an
+                                    // index left over from before a rewrite.
+                                    this.unwanted.clear();
+                                    let remove = remove.clone();
                                     this.library.update(cx, |library, cx| {
                                         library.remove_streams(&path, remove, cx)
                                     });
@@ -1166,10 +1140,7 @@ impl Inspector {
         if !duplicates.is_empty() {
             let detail = format!(
                 "Keeps the best video, and the best audio track in each language. Marks {} for removal.",
-                match duplicates.len() {
-                    1 => "1 stream".to_owned(),
-                    n => format!("{n} streams"),
-                }
+                format::count(duplicates.len(), "stream")
             );
             let in_effect = duplicates.iter().all(|i| self.unwanted.contains(i));
             rows.push(
@@ -1349,16 +1320,8 @@ impl Inspector {
                 // Average and peak lead the chart; the rest of the spread here.
                 .child(
                     section("Overall", false, cx)
-                        .child(ui::field_with_rail(
-                            "Median",
-                            format::bitrate(analysis.stats.median),
-                            self.rail(), cx,
-                        ))
-                        .child(ui::field_with_rail(
-                            "Lowest",
-                            format::bitrate(analysis.stats.min),
-                            self.rail(), cx,
-                        )),
+                        .child(self.field("Median", format::bitrate(analysis.stats.median), cx))
+                        .child(self.field("Lowest", format::bitrate(analysis.stats.min), cx)),
                 )
                 .child(section("Streams", false, cx).children(shares(&analysis, cx))),
         }
@@ -1370,17 +1333,10 @@ impl Inspector {
         let totals = MediaTotals::of(items, library);
         let bytes = file_bytes(items);
         let selection = section("Selection", false, cx)
-            .child(ui::field_with_rail(
-                "Size",
-                format::size(bytes),
-                self.rail(),
-                cx,
-            ))
+            .child(self.field("Size", format::size(bytes), cx))
             .when_some(
                 totals.render_duration(self.value_width(), window, cx),
-                |this, duration| {
-                    this.child(ui::field_with_rail("Duration", duration, self.rail(), cx))
-                },
+                |this, duration| this.child(self.field("Duration", duration, cx)),
             );
         summary_pane("selection-summary")
             .child(header(
@@ -1507,9 +1463,7 @@ impl Inspector {
             scoped_section("Media", scope.clone(), cx)
                 .when_some(
                     totals.render_duration(self.value_width(), window, cx),
-                    |this, duration| {
-                        this.child(ui::field_with_rail("Duration", duration, self.rail(), cx))
-                    },
+                    |this, duration| this.child(self.field("Duration", duration, cx)),
                 )
                 .child(
                     div()
@@ -1624,10 +1578,7 @@ fn file_hue(kind: Kind, t: &Theme) -> Hsla {
 
 /// The scope of a folder summary beside a search: "Whole folder · 11 items".
 fn whole_folder(items: usize) -> String {
-    match items {
-        1 => "Whole folder · 1 item".to_owned(),
-        n => format!("Whole folder · {n} items"),
-    }
+    format!("Whole folder · {}", format::count(items, "item"))
 }
 
 /// How far a copy or move into the folder shown has got, for its header:
@@ -1641,8 +1592,11 @@ fn arrival(detail: &seer_core::transfer::Detail, pending: &str, verb: &str) -> V
         .then(|| format!("{} of {} files", detail.files_done, detail.files_total));
     match (detail.bytes_total, detail.files_total) {
         (0, 0) => vec![pending.to_owned()],
-        (0, 1) => vec![format!("{} of 1 file arrived", detail.files_done)],
-        (0, total) => vec![format!("{} of {total} files arrived", detail.files_done)],
+        (0, total) => vec![format!(
+            "{} of {} arrived",
+            detail.files_done,
+            format::count(total as usize, "file")
+        )],
         (bytes, _) => [
             Some(format!(
                 "{} of {} {verb}",
@@ -1664,7 +1618,7 @@ struct MediaTotals {
     /// Media files that can be read here (not on a device).
     media: usize,
     /// What those files are, for "2 of 3 videos".
-    noun: (&'static str, &'static str),
+    noun: &'static str,
     /// Of those, the ones read.
     read: usize,
     /// Of those, the ones that could not be read.
@@ -1716,9 +1670,9 @@ impl MediaTotals {
             }
         }
         let noun = match (videos, audios) {
-            (_, 0) => ("video", "videos"),
-            (0, _) => ("audio file", "audio files"),
-            _ => ("media file", "media files"),
+            (_, 0) => "video",
+            (0, _) => "audio file",
+            _ => "media file",
         };
         MediaTotals {
             media,
@@ -1786,13 +1740,8 @@ impl MediaTotals {
     /// "2 of 3 videos" while some files are not (or cannot be) read, so
     /// the codec counts say what they count.
     fn coverage(&self) -> Option<String> {
-        (self.read < self.media).then(|| {
-            let noun = match self.media {
-                1 => self.noun.0,
-                _ => self.noun.1,
-            };
-            format!("{} of {} {noun}", self.read, self.media)
-        })
+        (self.read < self.media)
+            .then(|| format!("{} of {}", self.read, format::count(self.media, self.noun)))
     }
 
     /// "Video: H.264 3 · HEVC 1", "Audio: AAC 4" under "Files by codec":
@@ -1998,7 +1947,7 @@ fn header(
 /// (F4-1).
 fn header_icon(path: &Path, is_dir: bool, cx: &App) -> Option<AnyElement> {
     if !is_dir {
-        return native::icon_for(path, is_dir, f32::from(size::ICON_HEADER) as usize)
+        return native::icon_for(path, f32::from(size::ICON_HEADER) as usize)
             .map(|icon| img(icon).size(size::ICON_HEADER).into_any_element());
     }
     let disk = match path.parent() {
@@ -2333,13 +2282,11 @@ fn media_fields(info: &MediaInfo, rail: Pixels, room: Pixels, window: &Window, c
     ] {
         let n = info.streams_of(kind).count();
         if n > 0 {
-            let noun = match (kind, n) {
-                (StreamKind::Attachment, 1) => "file",
-                (StreamKind::Attachment, _) => "files",
-                (_, 1) => "stream",
-                _ => "streams",
+            let noun = match kind {
+                StreamKind::Attachment => "file",
+                _ => "stream",
             };
-            rows = rows.child(ui::field_with_rail(label, format!("{n} {noun}"), rail, cx));
+            rows = rows.child(ui::field_with_rail(label, format::count(n, noun), rail, cx));
         }
     }
     rows
@@ -2374,10 +2321,6 @@ fn named_stream(stream: &Stream, alone: bool) -> (String, Vec<String>) {
     (name, details)
 }
 
-/// Everything about a stream after its codec, profile first, flags last:
-/// "Constrained Baseline", "1920 × 1080", "24 fps", "8-bit", "Default".
-/// "Default" says something only beside another stream of its kind, so it
-/// is left out when the stream is `alone`.
 /// What a screen reader says for a stream's removal checkbox: the track
 /// ("Audio 2" when the file has more than one of its kind), its codec, its
 /// language and its title. "Remove Audio 2, AAC, Tamil".
@@ -2392,52 +2335,49 @@ fn removal_label(stream: &Stream, nth: Option<usize>) -> String {
     parts.join(", ")
 }
 
+/// Everything about a stream after its codec, profile first, flags last:
+/// "Constrained Baseline", "1920 × 1080", "24 fps", "8-bit", "Default".
+/// "Default" says something only beside another stream of its kind, so it
+/// is left out when the stream is `alone`.
 fn stream_details(stream: &Stream, alone: bool) -> Vec<String> {
     let mut parts: Vec<String> = stream.profile.iter().cloned().collect();
     match stream.kind {
-        StreamKind::Video => {
-            if let (Some(w), Some(h)) = (stream.width, stream.height) {
-                parts.push(format::resolution(w, h));
-            }
-            if let Some(fps) = stream.frame_rate {
-                parts.push(format::frame_rate(fps));
-            }
-            if let Some(depth) = stream.bit_depth {
-                parts.push(format!("{depth}-bit"));
-            }
-            if let Some(range) = stream.dynamic_range() {
-                parts.push(range.to_owned());
-            }
-        }
+        StreamKind::Video => parts.extend(
+            [
+                stream
+                    .width
+                    .zip(stream.height)
+                    .map(|(w, h)| format::resolution(w, h)),
+                stream.frame_rate.map(format::frame_rate),
+                stream.bit_depth.map(|depth| format!("{depth}-bit")),
+                stream.dynamic_range().map(str::to_owned),
+            ]
+            .into_iter()
+            .flatten(),
+        ),
         StreamKind::Audio => {
-            if let Some(channels) = stream.channels {
-                parts.push(format::channels(channels));
-            }
-            if let Some(rate) = stream.sample_rate {
-                parts.push(format::sample_rate(rate));
-            }
+            parts.extend(stream.channels.map(format::channels));
+            parts.extend(stream.sample_rate.map(format::sample_rate));
         }
         _ => {}
     }
-    if let Some(language) = &stream.language {
-        parts.push(format::language(language));
-    }
-    if let Some(title) = &stream.title {
-        parts.push(format!("“{title}”"));
-    }
+    parts.extend(stream.language.as_deref().map(format::language));
+    parts.extend(stream.title.as_ref().map(|title| format!("“{title}”")));
     let flags = &stream.flags;
-    for (set, label) in [
+    let labels = [
         (flags.default && !alone, "Default"),
         (flags.forced, "Forced"),
         (flags.commentary, "Commentary"),
         (flags.hearing_impaired, "SDH"),
         (flags.visual_impaired, "Audio description"),
         (flags.attached_picture, "Cover art"),
-    ] {
-        if set {
-            parts.push(label.to_owned());
-        }
-    }
+    ];
+    parts.extend(
+        labels
+            .into_iter()
+            .filter(|(set, _)| *set)
+            .map(|(_, label)| label.to_owned()),
+    );
     parts
 }
 
@@ -2477,53 +2417,54 @@ fn kind_name(entry: &Entry) -> String {
 
 /// "3 videos", "1 audio file".
 fn count_of(kind: Kind, n: usize) -> String {
-    let (one, many) = match kind {
-        Kind::Folder => ("folder", "folders"),
-        Kind::Video => ("video", "videos"),
-        Kind::Audio => ("audio file", "audio files"),
-        Kind::Image => ("image", "images"),
-        Kind::Subtitle => ("subtitle file", "subtitle files"),
-        Kind::Other => ("document", "documents"),
+    let noun = match kind {
+        Kind::Folder => "folder",
+        Kind::Video => "video",
+        Kind::Audio => "audio file",
+        Kind::Image => "image",
+        Kind::Subtitle => "subtitle file",
+        Kind::Other => "document",
     };
-    format!("{n} {}", if n == 1 { one } else { many })
+    format::count(n, noun)
 }
 
 /// Every kind in the items with its count: "3 videos", "2 folders".
 fn kind_counts(items: &[Entry]) -> Vec<String> {
-    [
-        Kind::Video,
-        Kind::Audio,
-        Kind::Folder,
-        Kind::Image,
-        Kind::Subtitle,
-        Kind::Other,
-    ]
-    .into_iter()
-    .filter_map(|kind| {
-        let n = items.iter().filter(|e| e.kind == kind).count();
-        (n > 0).then(|| count_of(kind, n))
-    })
-    .collect()
+    counts_of(
+        items,
+        &[
+            Kind::Video,
+            Kind::Audio,
+            Kind::Folder,
+            Kind::Image,
+            Kind::Subtitle,
+            Kind::Other,
+        ],
+    )
+}
+
+/// The count of each of `kinds` among the items, in that order, leaving out
+/// those with none.
+fn counts_of(items: &[Entry], kinds: &[Kind]) -> Vec<String> {
+    kinds
+        .iter()
+        .filter_map(|&kind| {
+            let n = items.iter().filter(|e| e.kind == kind).count();
+            (n > 0).then(|| count_of(kind, n))
+        })
+        .collect()
 }
 
 /// A folder's contents in a few words: media and folders by name, the rest
 /// together. "7 videos", "3 folders", "2 other files".
 fn folder_counts(items: &[Entry]) -> Vec<String> {
-    let mut counts: Vec<String> = [Kind::Video, Kind::Audio, Kind::Folder]
-        .into_iter()
-        .filter_map(|kind| {
-            let n = items.iter().filter(|e| e.kind == kind).count();
-            (n > 0).then(|| count_of(kind, n))
-        })
-        .collect();
+    let mut counts = counts_of(items, &[Kind::Video, Kind::Audio, Kind::Folder]);
     let rest = items
         .iter()
         .filter(|e| matches!(e.kind, Kind::Image | Kind::Subtitle | Kind::Other))
         .count();
-    match rest {
-        0 => {}
-        1 => counts.push("1 other file".to_owned()),
-        n => counts.push(format!("{n} other files")),
+    if rest > 0 {
+        counts.push(format::count(rest, "other file"));
     }
     counts
 }
@@ -2762,7 +2703,7 @@ mod tests {
     fn totals(media: usize, read: usize, unreadable: usize, seconds: f64) -> MediaTotals {
         MediaTotals {
             media,
-            noun: ("video", "videos"),
+            noun: "video",
             read,
             unreadable,
             seconds,
@@ -2815,31 +2756,12 @@ mod tests {
     #[test]
     fn default_is_said_only_beside_another_stream() {
         let stream = Stream {
-            index: 0,
-            kind: StreamKind::Audio,
-            codec: "aac".to_owned(),
-            codec_description: None,
             profile: Some("LC".to_owned()),
-            language: None,
-            title: None,
             flags: StreamFlags {
                 default: true,
                 ..StreamFlags::default()
             },
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
-            width: None,
-            height: None,
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
-            channels: None,
-            channel_layout: None,
+            ..Stream::new(0, StreamKind::Audio, "aac")
         };
         assert_eq!(stream_details(&stream, true), ["LC"]);
         assert_eq!(stream_details(&stream, false), ["LC", "Default"]);
@@ -2939,8 +2861,6 @@ mod tests {
     fn a_copy_says_what_has_arrived() {
         let detail = |bytes_done, bytes_total, files_done, files_total| Detail {
             name: String::new(),
-            file_done: 0,
-            file_size: 0,
             files_done,
             files_total,
             bytes_done,

@@ -143,9 +143,16 @@ fn copy_without_streams() {
     };
     let out = dir.path().join("pruned.mkv");
     let cancel = AtomicBool::new(false);
+    let without = |out: &Path, remove: &[usize]| {
+        let edits = seer_core::remux::Edits {
+            remove: remove.to_vec(),
+            ..Default::default()
+        };
+        seer_core::remux::copy_with(&path, out, &edits, &cancel, |_| {})
+    };
 
     // Drop the commentary track (stream 2).
-    seer_core::remux::copy_without(&path, &out, &[2], &cancel, |_| {}).unwrap();
+    without(&out, &[2]).unwrap();
     let before = seer_core::probe::probe(&path).unwrap();
     let after = seer_core::probe::probe(&out).unwrap();
     assert_eq!(after.streams.len(), 2);
@@ -178,8 +185,8 @@ fn copy_without_streams() {
 
     // Refusals leave nothing behind.
     let none = dir.path().join("none.mkv");
-    assert!(seer_core::remux::copy_without(&path, &none, &[0, 1, 2], &cancel, |_| {}).is_err());
-    assert!(seer_core::remux::copy_without(&path, &none, &[9], &cancel, |_| {}).is_err());
+    assert!(without(&none, &[0, 1, 2]).is_err());
+    assert!(without(&none, &[9]).is_err());
     assert!(!none.exists());
 }
 
@@ -241,4 +248,41 @@ fn retitles_streams_without_touching_their_data() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn stills_spread_across_a_video_and_keep_its_shape() {
+    seer_core::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(path) = sample(dir.path()) else {
+        eprintln!("ffmpeg not available; skipping");
+        return;
+    };
+    let mut stills = Vec::new();
+    seer_core::frames::stills(&path, 4, 320, |still| {
+        stills.push(still);
+        true
+    })
+    .unwrap();
+    assert_eq!(stills.len(), 4);
+    for still in &stills {
+        // 640×360 is 16:9, so 320 wide is 180 tall.
+        assert_eq!((still.width, still.height), (320, 180));
+        assert_eq!(still.bgra.len(), 320 * 180 * 4);
+    }
+    let times: Vec<f64> = stills.iter().map(|s| s.at).collect();
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+    assert!(times[0] > 0. && times[3] < 6., "{times:?}");
+
+    // Stopping early is honoured.
+    let mut seen = 0;
+    seer_core::frames::stills(&path, 4, 320, |_| {
+        seen += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!(seen, 1);
+
+    // The sample has no cover art.
+    assert!(seer_core::frames::cover(&path, 320).unwrap().is_none());
 }

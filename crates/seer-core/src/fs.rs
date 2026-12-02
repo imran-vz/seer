@@ -18,6 +18,13 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The kind of a file, going by its extension.
+    pub fn of_file(path: &Path) -> Kind {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map_or(Kind::Other, Kind::from_extension)
+    }
+
     pub fn from_extension(ext: &str) -> Kind {
         match ext.to_ascii_lowercase().as_str() {
             "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts" | "m2ts"
@@ -80,29 +87,11 @@ impl Entry {
 
 /// Extensions of documents that are read as text.
 fn is_text_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "txt"
-            | "md"
-            | "markdown"
-            | "rtf"
-            | "nfo"
-            | "log"
-            | "csv"
-            | "json"
-            | "xml"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "ini"
-            | "cue"
-            | "m3u"
-            | "m3u8"
-            | "pdf"
-            | "doc"
-            | "docx"
-            | "pages"
-    )
+    [
+        "txt", "md", "markdown", "rtf", "nfo", "log", "csv", "json", "xml", "yaml", "yml", "toml",
+        "ini", "cue", "m3u", "m3u8", "pdf", "doc", "docx", "pages",
+    ]
+    .contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Lists a directory. Entries that cannot be read are skipped, not fatal.
@@ -119,10 +108,7 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
         let kind = if meta.is_dir() {
             Kind::Folder
         } else {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(Kind::from_extension)
-                .unwrap_or(Kind::Other)
+            Kind::of_file(&path)
         };
         entries.push(Entry {
             hidden: name.starts_with('.'),
@@ -342,14 +328,6 @@ mod tests {
 
     #[test]
     fn text_documents_are_told_apart() {
-        let entry = |name: &str, kind| Entry {
-            name: name.into(),
-            path: PathBuf::from("/media").join(name),
-            kind,
-            size: 0,
-            modified: None,
-            hidden: false,
-        };
         assert!(entry("Notes.txt", Kind::Other).is_text());
         assert!(entry("README.MD", Kind::Other).is_text());
         assert!(!entry("setup.dmg", Kind::Other).is_text());
@@ -387,41 +365,14 @@ mod tests {
     }
 
     fn stream(kind: crate::probe::StreamKind, codec: &str) -> crate::probe::Stream {
-        crate::probe::Stream {
-            index: 0,
-            kind,
-            codec: codec.into(),
-            codec_description: None,
-            profile: None,
-            language: None,
-            title: None,
-            flags: Default::default(),
-            bit_rate: None,
-            duration: None,
-            tags: Vec::new(),
-            width: None,
-            height: None,
-            frame_rate: None,
-            pixel_format: None,
-            bit_depth: None,
-            color_space: None,
-            color_transfer: None,
-            color_primaries: None,
-            sample_rate: None,
-            channels: None,
-            channel_layout: None,
-        }
+        crate::probe::Stream::new(0, kind, codec)
     }
 
     fn info(duration: f64, streams: Vec<crate::probe::Stream>) -> MediaInfo {
         MediaInfo {
-            container: String::new(),
-            container_description: String::new(),
             duration,
-            bit_rate: 0,
-            tags: Vec::new(),
             streams,
-            chapters: Vec::new(),
+            ..Default::default()
         }
     }
 

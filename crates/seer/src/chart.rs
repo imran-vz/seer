@@ -701,7 +701,6 @@ mod tests {
                 peak_at: 0.,
             },
             streams,
-            packets: 0,
         }
     }
 

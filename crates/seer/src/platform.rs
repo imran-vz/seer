@@ -8,7 +8,6 @@
 //! wording and shortcut hints on the Mac, while the key bindings stay the
 //! Mac's (they follow [`host`], the OS actually running).
 
-use crate::theme::size;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::{Pixels, SharedString, px};
 use std::sync::OnceLock;
@@ -25,13 +24,7 @@ pub enum Os {
 
 /// The OS Seer is running on. Key bindings and system services follow this.
 pub fn host() -> Os {
-    if cfg!(target_os = "macos") {
-        Os::Mac
-    } else if cfg!(target_os = "windows") {
-        Os::Windows
-    } else {
-        Os::Linux
-    }
+    TARGET
 }
 
 /// The OS whose layout and wording Seer presents: [`host`], unless a debug
@@ -96,20 +89,12 @@ pub struct Chrome {
     /// The sidebar may let the window's blur show through (macOS only).
     pub translucent_sidebar: bool,
     /// Where the command menu is: the menu bar, or a "Main Menu" button in
-    /// the titlebar built with `ui::command_menu`.
+    /// the titlebar built with `ui::command_menu_with`.
     pub menu: MenuPlacement,
-    /// Bare titlebar always kept free of controls, so the window can be
-    /// dragged by it. The breadcrumb gives up room before this does.
-    pub drag_min: Pixels,
     /// Seer's last titlebar control is separated from window controls on
     /// the same side by a hairline with `size::GAP` on each side of it.
     /// That space is not in `leading` or `trailing`; add it when true.
     pub controls_separator: bool,
-    /// The host's UI font families, preferred first. `theme::font` uses the
-    /// first one installed, else the system font.
-    pub fonts: &'static [&'static str],
-    /// The host's text sizes and list row height.
-    pub scale: TypeScale,
 }
 
 /// Text sizes and the list row height of an OS, in points (plain numbers,
@@ -190,6 +175,15 @@ pub const fn fonts(os: Os) -> &'static [&'static str] {
     }
 }
 
+/// The monospaced family each OS ships, for previewed code and plain text.
+pub const fn mono_font(os: Os) -> &'static str {
+    match os {
+        Os::Mac => "Menlo",
+        Os::Windows => "Cascadia Mono",
+        Os::Linux => "Adwaita Mono",
+    }
+}
+
 /// Windows and GNOME open the "Main Menu" when Alt is pressed and released
 /// on its own (F10 is bound as [`Command::MainMenu`]). The window watches
 /// modifier changes for this; GPUI has no key binding for a bare modifier.
@@ -225,10 +219,7 @@ pub fn chrome() -> Chrome {
             titlebar: px(40.),
             translucent_sidebar: true,
             menu: MenuPlacement::MenuBar,
-            drag_min: size::DRAG_MIN,
             controls_separator: false,
-            fonts: fonts(Os::Mac),
-            scale: scale(Os::Mac),
         },
         // Three 46px caption buttons; a 48px title bar because it holds
         // interactive content (Microsoft's "tall" title bar).
@@ -240,10 +231,7 @@ pub fn chrome() -> Chrome {
             titlebar: px(48.),
             translucent_sidebar: false,
             menu: MenuPlacement::TitlebarLeading,
-            drag_min: size::DRAG_MIN,
             controls_separator: true,
-            fonts: fonts(Os::Windows),
-            scale: scale(Os::Windows),
         },
         // GNOME's default button layout is a single close button at the end.
         Os::Linux => Chrome {
@@ -254,10 +242,7 @@ pub fn chrome() -> Chrome {
             titlebar: px(46.),
             translucent_sidebar: false,
             menu: MenuPlacement::TitlebarTrailing,
-            drag_min: size::DRAG_MIN,
             controls_separator: true,
-            fonts: fonts(Os::Linux),
-            scale: scale(Os::Linux),
         },
     }
 }
@@ -305,6 +290,8 @@ pub enum Command {
     MoveToLast,
     AnalyzeBitrate,
     ShowTransfers,
+    /// Shows the selected file at the size of the window, and closes it.
+    QuickLook,
     /// Opens the "Main Menu" button's menu (Windows and GNOME).
     MainMenu,
     /// Opens the focused row's context menu from the keyboard.
@@ -324,6 +311,10 @@ pub fn label(command: Command) -> &'static str {
         Minimize => "Minimize",
         // It opens a folder chooser, so it is worded as Open, not Go.
         GoToFolder => "Open Folder…",
+        QuickLook => match os {
+            Os::Mac => "Quick Look",
+            _ => "Preview",
+        },
         OpenSelection => "Open",
         NewFolder => "New Folder",
         Rename => "Rename",
@@ -372,6 +363,21 @@ pub fn file_manager() -> &'static str {
         Os::Mac => "Finder",
         Os::Windows => "File Explorer",
         Os::Linux => "Files",
+    }
+}
+
+/// The app the system opens `path` with ("Preview", "IINA"), for an "Open
+/// with Preview" button. `None` when no app claims it.
+pub fn default_app(path: &std::path::Path) -> Option<String> {
+    crate::native::default_app(path)
+}
+
+/// The presented OS by name, for sentences about what it can do.
+pub fn os_name() -> &'static str {
+    match os() {
+        Os::Mac => "macOS",
+        Os::Windows => "Windows",
+        Os::Linux => "This computer",
     }
 }
 
@@ -444,6 +450,9 @@ pub fn keys(command: Command, os: Os) -> &'static [&'static str] {
         MoveToFirst => pick(mac, &["home", "alt-up"], &["home"]),
         MoveToLast => pick(mac, &["end", "alt-down"], &["end"]),
         AnalyzeBitrate => pick(mac, &["cmd-b"], &["ctrl-b"]),
+        // Finder's Quick Look (and its ⌘Y); GNOME's Sushi and Windows'
+        // PowerToys Peek take Space too.
+        QuickLook => pick(mac, &["space", "cmd-y"], &["space"]),
         // Browsers' Downloads: Ctrl-J; ⇧⌘J is free in Finder.
         ShowTransfers => pick(mac, &["shift-cmd-j"], &["ctrl-j"]),
         // There is no Main Menu on the Mac: the menu bar has the commands.

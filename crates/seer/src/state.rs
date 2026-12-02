@@ -1,5 +1,6 @@
 //! What the app remembers between launches.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ pub struct Saved {
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
     pub show_hidden: bool,
-    /// "name", "size" or "modified".
+    /// "name", "size", "modified", "duration", "video" or "audio".
     pub sort: String,
     pub ascending: bool,
     /// x, y, width, height of the window in points.
@@ -35,27 +36,40 @@ impl Default for Saved {
     }
 }
 
-fn file() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("Seer").join("state.json"))
-}
-
 impl Saved {
     pub fn load() -> Saved {
-        file()
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        load_json("state.json")
     }
 
     pub fn save(&self) {
-        let Some(file) = file() else { return };
-        let write = || -> anyhow::Result<()> {
-            std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
-            std::fs::write(&file, serde_json::to_vec_pretty(self)?)?;
-            Ok(())
-        };
-        if let Err(e) = write() {
-            log::warn!("could not save state: {e:#}");
-        }
+        save_json("state.json", self, "state");
+    }
+}
+
+/// `name` in Seer's folder of the user's data.
+pub fn data_file(name: &str) -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("Seer").join(name))
+}
+
+/// Reads the JSON file `name` from Seer's data folder; the default when it
+/// is missing or unreadable.
+pub fn load_json<T: DeserializeOwned + Default>(name: &str) -> T {
+    data_file(name)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Writes `value` as the JSON file `name` in Seer's data folder. A failure
+/// is logged as not saving `what`, and otherwise ignored.
+pub fn save_json<T: Serialize>(name: &str, value: &T, what: &str) {
+    let Some(file) = data_file(name) else { return };
+    let write = || -> anyhow::Result<()> {
+        std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+        std::fs::write(&file, serde_json::to_vec_pretty(value)?)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        log::warn!("could not save {what}: {e:#}");
     }
 }
