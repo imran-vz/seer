@@ -2,7 +2,8 @@
 //! through it. Behaviour follows Finder's list view.
 
 use crate::actions::*;
-use crate::devices::{Devices, DevicesEvent, Dragged, Ending, Unresolved};
+use crate::devices::{Devices, DevicesEvent, Dragged};
+use crate::jobs::{Ending, Jobs, JobsEvent, Kind as JobKind, Unresolved};
 use crate::library::{Library, Probe};
 use crate::platform::{self, Command};
 use crate::theme::{self, Theme, size, text};
@@ -18,9 +19,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use seer_core::format;
 use seer_core::fs::{self, Entry, Kind, SortKey};
+use seer_core::job::{Detail, ItemStatus, Progress, Stage};
 use seer_core::mtp;
 use seer_core::probe::{MediaInfo, StreamKind};
-use seer_core::transfer::{Detail, ItemStatus, Mode, Progress, Stage};
+use seer_core::transfer::Mode;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -246,8 +248,8 @@ fn fit_columns(
 /// The longest names, by characters, measured to size the Name column. The
 /// widest name is among them, and a large folder stays cheap to measure.
 const NAMES_MEASURED: usize = 64;
-/// Most items of one transfer drawn at once.
-const TRANSFER_ROWS: usize = 50;
+/// Most items of one job drawn at once.
+const JOB_ROWS: usize = 50;
 /// How long typed characters keep accumulating for type-to-select.
 const TYPEAHEAD: Duration = Duration::from_secs(1);
 
@@ -305,11 +307,12 @@ pub struct Browser {
     lead_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     list_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus: FocusHandle,
-    /// The status bar's transfer trigger, so dismissing the last outcome
+    /// The status bar's activity trigger, so dismissing the last outcome
     /// can tell whether focus is about to go with it.
     activity_focus: FocusHandle,
     library: Entity<Library>,
     devices: Entity<Devices>,
+    jobs: Entity<Jobs>,
     load: Option<Task<()>>,
     watch: Option<(notify::RecommendedWatcher, Task<()>)>,
 }
@@ -350,9 +353,15 @@ impl Browser {
                     this.reload(cx);
                 }
             }
-            // A failure stays in the status bar's activity until it is
-            // dismissed there, so it is not repeated as a notice.
-            DevicesEvent::Finished => this.reload(cx),
+        })
+        .detach();
+        let jobs = Jobs::global(cx);
+        cx.observe(&jobs, |_, _, cx| cx.notify()).detach();
+        // A copy, move or rewrite changed what is on disk. A failure stays
+        // in the status bar's activity until it is dismissed there, so it
+        // is not repeated as a notice.
+        cx.subscribe(&jobs, |this, _, event: &JobsEvent, cx| match event {
+            JobsEvent::Finished => this.reload(cx),
         })
         .detach();
         let mut this = Browser {
@@ -389,6 +398,7 @@ impl Browser {
             activity_focus: cx.focus_handle().tab_stop(true),
             library,
             devices,
+            jobs,
             load: None,
             watch: None,
         };
@@ -799,9 +809,8 @@ impl Browser {
         }
         self.notice = None;
         let (sources, mode) = (dragged.0.to_vec(), dragged.mode(&folder));
-        self.devices.update(cx, |devices, cx| {
-            devices.transfer(sources, folder, mode, cx)
-        });
+        self.jobs
+            .update(cx, |jobs, cx| jobs.transfer(sources, folder, mode, cx));
         cx.notify();
     }
 
@@ -1262,8 +1271,8 @@ impl Browser {
     fn receive(&mut self, sources: Vec<PathBuf>, mode: Mode, cx: &mut Context<Self>) {
         self.notice = None;
         let dest = self.dir.clone();
-        self.devices
-            .update(cx, |devices, cx| devices.transfer(sources, dest, mode, cx));
+        self.jobs
+            .update(cx, |jobs, cx| jobs.transfer(sources, dest, mode, cx));
         cx.notify();
     }
 
@@ -1608,7 +1617,7 @@ impl Browser {
     /// edge. Never the path: the titlebar says where this is.
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx).clone();
-        let jobs = self.library.read(cx).running_jobs();
+        let analyses = self.library.read(cx).analyses();
         let activity = activity(cx);
         let bytes: u64 = self.selection().iter().map(|e| e.size).sum();
         let summary = status_summary(self.rows.len(), self.selected.len(), bytes, self.filtered());
@@ -1658,8 +1667,8 @@ impl Browser {
                     .text_color(t.red)
                     .children(self.notice.clone()),
             )
-            .when(jobs > 0, |this| {
-                let label = format!("{} running", format::count(jobs, "job"));
+            .when(analyses > 0, |this| {
+                let label = format!("Analysing {}", format::count(analyses, "file"));
                 this.child(div().flex_none().child(label))
             })
             .when_some(activity, |this, (activity, unresolved)| {
@@ -1717,7 +1726,7 @@ impl Browser {
                         },
                     )),
                 )
-        } else if let Some(incoming) = self.devices.read(cx).incoming(&self.dir) {
+        } else if let Some(incoming) = self.jobs.read(cx).incoming(&self.dir) {
             // Not empty for long: say what is on its way. The inspector
             // says the same.
             ui::EmptyState::new(incoming.arriving())
@@ -1982,27 +1991,26 @@ fn matches(n: usize) -> String {
 
 /// What the status bar's activity trigger shows.
 enum Activity {
-    /// Transfers are running: what the first is doing, or how many run,
-    /// and how far they have got together.
+    /// Jobs are running: what the first is doing, or how many run, and how
+    /// far they have got together.
     Running { label: SharedString, fraction: f32 },
-    /// The last transfer ended.
+    /// The last job ended.
     Ended {
         ending: Ending,
         summary: SharedString,
     },
-    /// The last transfer's notice has gone; its receipt is kept until it is
-    /// dismissed, behind a quiet "Last Transfer".
+    /// The last job's notice has gone; its receipt is kept until it is
+    /// dismissed, behind a quiet "Recent Activity".
     Receipt,
 }
 
-/// The transfer activity to show in the status bar, if there is any, and
-/// the stops and failures behind it that still wait to be dismissed.
+/// The activity to show in the status bar, if there is any, and the stops
+/// and failures behind it that still wait to be dismissed.
 fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
-    let devices = Devices::global(cx);
-    let devices = devices.read(cx);
-    let transfers = devices.transfers();
-    let activity = match transfers {
-        [] => devices
+    let jobs = Jobs::global(cx);
+    let jobs = jobs.read(cx);
+    let activity = match jobs.running() {
+        [] => jobs
             .finished()
             .last()
             .map(|finished| Activity::Ended {
@@ -2011,7 +2019,7 @@ fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
             })
             // Its notice has gone, but the receipt is kept until it is
             // dismissed: a quiet way back to it stays (S4-5).
-            .or_else(|| devices.receipt().map(|_| Activity::Receipt)),
+            .or_else(|| jobs.receipt().map(|_| Activity::Receipt)),
         running => {
             let fraction =
                 running.iter().map(|t| t.progress.fraction()).sum::<f32>() / running.len() as f32;
@@ -2020,7 +2028,7 @@ fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
                 [only] => format!("{} · {}", only.action, format::percent(fraction)),
                 many => format!(
                     "{} · {}",
-                    format::count(many.len(), "transfer"),
+                    format::count(many.len(), "job"),
                     format::percent(fraction)
                 ),
             };
@@ -2030,14 +2038,14 @@ fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
             })
         }
     };
-    activity.map(|activity| (activity, devices.unresolved()))
+    activity.map(|activity| (activity, jobs.unresolved()))
 }
 
-/// The status bar's one trigger for transfers: what is running and how far
-/// it has got, or how the last one ended, led by any stop or failure still
-/// waiting to be dismissed. Clicking it, or Return or Space once it has
-/// focus, opens the activity popover, which says what happened to every
-/// item and holds Stop; so does View › Show Transfers. Its chevron says it
+/// The status bar's one trigger for jobs (copies, moves, rewrites): what is
+/// running and how far it has got, or how the last one ended, led by any
+/// stop or failure still waiting to be dismissed. Clicking it, or Return or
+/// Space once it has focus, opens the activity popover, which says what
+/// happened to every item and holds Stop; so does View › Show Activity. Its chevron says it
 /// opens something. The bar yields first when the status bar is tight, then
 /// the label.
 fn activity_trigger(
@@ -2047,8 +2055,8 @@ fn activity_trigger(
     cx: &App,
 ) -> impl IntoElement {
     let t = Theme::of(cx).clone();
-    let devices = Devices::global(cx);
-    let open = devices.read(cx).details_open();
+    let jobs = Jobs::global(cx);
+    let open = jobs.read(cx).details_open();
     let chevron = ui::icon(IconName::ChevronUp, t.secondary_label)
         .size(size::ICON_SMALL)
         .flex_none();
@@ -2104,12 +2112,12 @@ fn activity_trigger(
             .min_w_0()
             .truncate()
             .text_color(t.secondary_label)
-            .child("Last Transfer"),
+            .child("Recent Activity"),
     };
     let content = div()
         .id("activity")
         .role(Role::Button)
-        .aria_label("Transfer details")
+        .aria_label("Activity details")
         .track_focus(&focus.trigger)
         .focus_visible(move |s| s.shadow(ring))
         // A click leaves focus on the list, so closing hands it back.
@@ -2124,13 +2132,13 @@ fn activity_trigger(
         .children(cue)
         .child(body)
         .child(chevron);
-    ui::overlay_card(Popover::new("transfer-details"), cx)
+    ui::overlay_card(Popover::new("activity-details"), cx)
         .anchor(Anchor::BottomRight)
-        // Follows `Devices`, so View › Show Transfers can open it.
+        // Follows `Jobs`, so View › Show Activity can open it.
         .open(open)
         .on_open_change(move |open, _, cx| {
             let open = *open;
-            devices.update(cx, |devices, cx| devices.set_details_open(open, cx));
+            jobs.update(cx, |jobs, cx| jobs.set_details_open(open, cx));
         })
         .trigger(ui::PopoverTrigger::new(content))
         .content(move |state, window, cx| {
@@ -2140,11 +2148,11 @@ fn activity_trigger(
                 trigger: focus.trigger.clone(),
                 list: focus.list.clone(),
             };
-            transfer_details(popover, window, cx)
+            activity_details(popover, window, cx)
         })
 }
 
-/// Where focus goes around the transfer trigger.
+/// Where focus goes around the activity trigger.
 struct Focus {
     trigger: FocusHandle,
     /// The file list: where focus lands when nothing better remains.
@@ -2182,22 +2190,22 @@ impl OpenDetails {
     }
 }
 
-/// How much faster the transfer bar gives up width than its label.
+/// How much faster the activity bar gives up width than its label.
 const TRANSFER_BAR_YIELD: f32 = 8.;
 
-/// The activity popover: one block per transfer, running ones first, then
-/// those that just ended. Each has its overall progress and every item that
-/// was asked for with its own state, so nothing in a transfer goes unseen.
-fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> Div {
+/// The activity popover: one block per job, running ones first, then those
+/// that just ended. Each has its overall progress and every item that was
+/// asked for with its own state, so nothing in a job goes unseen.
+fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> Div {
     let t = Theme::of(cx).clone();
-    let devices = Devices::global(cx);
+    let jobs = Jobs::global(cx);
     // Wide enough for "1.71 GB of 6.38 GB · 4 items, 6 files", never wider
     // than the window allows.
     // The card's own padding is inside its width.
     let width = size::POPOVER_WIDTH.min(window.viewport_size().width - size::SHEET_GUTTER * 2.)
         - size::PANE_PADDING * 2.;
 
-    // A block's title: the transfer, or how one ended.
+    // A block's title: the job, or how one ended.
     let title = |text: SharedString| {
         div()
             .flex_1()
@@ -2208,49 +2216,33 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
     };
     let mut blocks = Vec::new();
     {
-        let state = devices.read(cx);
-        for transfer in state.transfers() {
-            let id = transfer.id;
-            let stopping = transfer.progress.cancelled();
-            let detail = transfer.progress.detail();
-            let devices = devices.clone();
+        let state = jobs.read(cx);
+        for job in state.running() {
+            let id = job.id;
+            let stopping = job.progress.cancelled();
+            let detail = job.progress.detail();
+            let jobs = jobs.clone();
             let header = div()
                 .flex()
                 .items_center()
                 .gap(size::GAP)
                 .child(title(match stopping {
                     true => "Stopping…".into(),
-                    false => transfer.label.clone(),
+                    false => job.label.clone(),
                 }))
                 .child(
-                    ui::Button::new(
-                        ("stop", id),
-                        match transfer.mode {
-                            Mode::Copy => "Stop Copy",
-                            Mode::Move => "Stop Move",
-                        },
-                    )
-                    .small()
-                    .disabled(stopping)
-                    .on_click(move |_, _, cx| {
-                        devices.update(cx, |devices, cx| devices.cancel(id, cx))
-                    }),
+                    ui::Button::new(("stop", id), job.kind.stop_label())
+                        .small()
+                        .disabled(stopping)
+                        .on_click(move |_, _, cx| jobs.update(cx, |jobs, cx| jobs.cancel(id, cx))),
                 );
             let body = div()
                 .flex()
                 .flex_col()
                 .gap(size::GAP_SMALL)
-                .child(ui::progress_bar(transfer.progress.fraction(), cx))
-                .child(small(t.secondary_label).child(transfer_summary(&detail)));
-            blocks.push(transfer_block(
-                id,
-                header,
-                body,
-                &transfer.progress,
-                &detail,
-                &t,
-                cx,
-            ));
+                .child(ui::progress_bar(job.progress.fraction(), cx))
+                .child(small(t.secondary_label).child(job_summary(&detail, job.kind)));
+            blocks.push(job_block(id, header, body, &job.progress, &detail, &t, cx));
         }
         for finished in state.finished().collect::<Vec<_>>().into_iter().rev() {
             let detail = finished.progress.detail();
@@ -2260,7 +2252,7 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                 Ending::Failed => (Some(IconName::CircleAlert), t.red),
             };
             let id = finished.id;
-            let devices = devices.clone();
+            let jobs = jobs.clone();
             let popover = popover.clone();
             let header = div()
                 .flex()
@@ -2276,16 +2268,16 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                         ui::Button::new(("dismiss", id), "Dismiss")
                             .small()
                             .on_click(move |_, window, cx| {
-                                let emptied = devices.update(cx, |devices, cx| {
-                                    devices.dismiss(id, cx);
-                                    !devices.has_details()
+                                let emptied = jobs.update(cx, |jobs, cx| {
+                                    jobs.dismiss(id, cx);
+                                    !jobs.has_details()
                                 });
                                 popover.after_dismiss(emptied, window, cx);
                             }),
                     ),
                 );
-            let body = small(t.secondary_label).child(transfer_summary(&detail));
-            blocks.push(transfer_block(
+            let body = small(t.secondary_label).child(job_summary(&detail, finished.kind));
+            blocks.push(job_block(
                 id,
                 header,
                 body,
@@ -2307,7 +2299,7 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
         .line_height(text::BODY_LINE)
         .text_color(t.label)
         .when(blocks.is_empty(), |this| {
-            this.child(small(t.secondary_label).child("Nothing is being copied or moved."))
+            this.child(small(t.secondary_label).child("Nothing is running."))
         })
         .children(blocks.into_iter().enumerate().map(|(i, block)| {
             // Blocks after the first are set off by a hairline.
@@ -2321,18 +2313,19 @@ fn transfer_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
         }))
 }
 
-/// How much of a transfer is done, with its counts labelled: "1.71 GB of
+/// How much of a job is done, with its counts labelled: "1.71 GB of
 /// 6.38 GB · 4 items, 6 files"; once all of it is, "6.38 GB · 4 items,
-/// 6 files".
-fn transfer_summary(detail: &Detail) -> String {
+/// 6 files". A rewrite counts files: "4.20 GB of 33.1 GB · 2 files".
+fn job_summary(detail: &Detail, kind: JobKind) -> String {
     let files = detail.files_total as usize;
+    let noun = kind.noun();
     let items = match files > detail.items {
         true => format!(
             "{}, {}",
-            format::count(detail.items, "item"),
+            format::count(detail.items, noun),
             format::count(files, "file")
         ),
-        false => format::count(detail.items, "item"),
+        false => format::count(detail.items, noun),
     };
     match (detail.bytes_total, detail.files_total) {
         (0, 0) => "Preparing…".to_owned(),
@@ -2353,9 +2346,9 @@ fn transfer_summary(detail: &Detail) -> String {
     }
 }
 
-/// One transfer in the activity popover: its header, its progress, then its
+/// One job in the activity popover: its header, its progress, then its
 /// items in a list that scrolls.
-fn transfer_block(
+fn job_block(
     id: usize,
     header: Div,
     body: Div,
@@ -2365,15 +2358,15 @@ fn transfer_block(
     cx: &App,
 ) -> Div {
     // A long list is shown as a stretch around the item in hand.
-    let start = match detail.items > TRANSFER_ROWS {
+    let start = match detail.items > JOB_ROWS {
         true => detail
             .active
             .unwrap_or(0)
             .saturating_sub(2)
-            .min(detail.items - TRANSFER_ROWS),
+            .min(detail.items - JOB_ROWS),
         false => 0,
     };
-    let items = progress.items(start, TRANSFER_ROWS);
+    let items = progress.items(start, JOB_ROWS);
     let after = detail.items.saturating_sub(start + items.len());
     let note = |content: String| {
         div()
@@ -2385,7 +2378,7 @@ fn transfer_block(
     let rows: Vec<_> = items
         .into_iter()
         .enumerate()
-        .map(|(offset, item)| transfer_row(start + offset, item, &detail.name, t, cx))
+        .map(|(offset, item)| job_row(start + offset, item, &detail.name, t, cx))
         .collect();
     div()
         .flex()
@@ -2395,7 +2388,7 @@ fn transfer_block(
         .child(body)
         .child(
             div()
-                .id(("transfer-items", id))
+                .id(("job-items", id))
                 .max_h(size::TRANSFER_LIST)
                 .overflow_y_scroll()
                 .flex()
@@ -2417,15 +2410,10 @@ fn transfer_block(
         )
 }
 
-/// One item of a transfer: its name, where it stands and a mark at the
-/// trailing edge, and a bar of its own while it is the one in hand.
-fn transfer_row(
-    index: usize,
-    item: ItemStatus,
-    in_hand: &str,
-    t: &Theme,
-    cx: &App,
-) -> Stateful<Div> {
+/// One item of a job: its name, where it stands and a mark at the trailing
+/// edge, a bar of its own while it is the one in hand, and why it failed
+/// when it did.
+fn job_row(index: usize, item: ItemStatus, in_hand: &str, t: &Theme, cx: &App) -> Stateful<Div> {
     let active = item.stage == Stage::Active;
     let (state, color) = match &item.stage {
         Stage::Waiting => ("Waiting".to_owned(), t.secondary_label),
@@ -2696,7 +2684,7 @@ fn sort_arrow(ascending: bool, t: &Theme) -> gpui_kit::component::Icon {
     ui::icon(glyph, t.secondary_label).size(size::ICON_SMALL)
 }
 
-/// Small text in `color`, with figures that line up, for the transfer
+/// Small text in `color`, with figures that line up, for the activity
 /// popover's lines.
 fn small(color: Hsla) -> Div {
     div()
@@ -2718,9 +2706,10 @@ mod tests {
     // Not a glob: GPUI's own `test` attribute would shadow the standard one.
     use super::{
         Column, Detail, Entry, Kind, MediaInfo, PathBuf, Probe, SortKey, Value, columns_width,
-        fit_columns, format, glyph, list_comfort, list_essential, media_runs, name_floor, size,
-        sort_cue, status_summary, transfer_summary, ui, value,
+        fit_columns, format, glyph, job_summary, list_comfort, list_essential, media_runs,
+        name_floor, size, sort_cue, status_summary, ui, value,
     };
+    use crate::jobs::Kind as JobKind;
     use gpui_kit::{Hsla, Pixels, px};
     use seer_core::probe::{Stream, StreamKind};
     use std::sync::Arc;
@@ -3130,7 +3119,7 @@ mod tests {
     }
 
     #[test]
-    fn finished_transfers_drop_the_of() {
+    fn finished_jobs_drop_the_of() {
         let detail = |bytes_done, bytes_total, files_done, files_total| Detail {
             name: String::new(),
             files_done,
@@ -3141,20 +3130,29 @@ mod tests {
             active: None,
         };
         assert_eq!(
-            transfer_summary(&detail(1_710_000_000, 6_380_000_000, 2, 6)),
+            job_summary(&detail(1_710_000_000, 6_380_000_000, 2, 6), JobKind::Copy),
             "1.71 GB of 6.38 GB · 4 items, 6 files"
         );
         assert_eq!(
-            transfer_summary(&detail(6_380_000_000, 6_380_000_000, 6, 6)),
+            job_summary(&detail(6_380_000_000, 6_380_000_000, 6, 6), JobKind::Copy),
             "6.38 GB · 4 items, 6 files"
         );
         assert_eq!(
-            transfer_summary(&detail(0, 0, 2, 6)),
+            job_summary(&detail(0, 0, 2, 6), JobKind::Copy),
             "2 of 6 files · 4 items, 6 files"
         );
         assert_eq!(
-            transfer_summary(&detail(0, 0, 6, 6)),
+            job_summary(&detail(0, 0, 6, 6), JobKind::Copy),
             "6 files · 4 items, 6 files"
+        );
+        // A rewrite counts files, one per item.
+        let rewrite = Detail {
+            files_total: 4,
+            ..detail(4_200_000_000, 33_100_000_000, 1, 4)
+        };
+        assert_eq!(
+            job_summary(&rewrite, JobKind::FixNames { names: 6 }),
+            "4.20 GB of 33.10 GB · 4 files"
         );
     }
 }

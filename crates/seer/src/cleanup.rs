@@ -2,24 +2,31 @@
 //! depth, with the names that carry a web address or don't describe their
 //! stream, and a way to put them right in one go. Shown in a sheet over the
 //! window (`ui::Sheet`).
+//!
+//! Fix starts a job (`jobs`) and the sheet then shows it: each file's
+//! progress and how it ended. Run in Background (or Escape) closes the
+//! sheet and leaves the job running, followed in the status bar's activity
+//! like a copy. A file another job is rewriting is shown as such and left
+//! alone.
 
 use crate::browser::folder_name;
+use crate::jobs::{Jobs, Kind as JobKind};
 use crate::library::{Library, Probe, probe_one};
 use crate::platform::{self, Command};
 use crate::theme::{self, Theme, size, text};
 use crate::ui::{self, Tip as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use seer_core::bitrate::Cancelled;
 use seer_core::format;
 use seer_core::fs::{Entry, Kind};
+use seer_core::job::{Progress, Stage};
 use seer_core::probe::MediaInfo;
 use seer_core::remux;
 use seer_core::titles::{self, Fix, Issue, Target, Unread};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum CleanupEvent {
     /// The person is finished with the review.
@@ -39,12 +46,18 @@ pub fn worth_reviewing<'a>(items: impl IntoIterator<Item = &'a Entry>) -> bool {
 
 enum FileState {
     Waiting,
-    Rewriting,
+    /// In this review's job, behind the file in hand.
+    Queued,
+    /// In hand, this far through.
+    Rewriting(f32),
     /// Rewritten with `fix`; only the issues in the set were written.
     Fixed(Fix, HashSet<usize>),
     Failed(SharedString),
     /// The scan could not read the file, so its names were not checked.
     Unreadable,
+    /// Another job took the file on while this review was open, so what
+    /// the review says of it may no longer hold. Left alone.
+    Elsewhere,
 }
 
 struct Flagged {
@@ -65,6 +78,22 @@ impl Flagged {
     fn fixed(&self) -> bool {
         matches!(self.state, FileState::Fixed(..))
     }
+
+    /// Whether its ticks can still be changed and it can be fixed.
+    fn open(&self) -> bool {
+        matches!(self.state, FileState::Waiting | FileState::Failed(_))
+    }
+}
+
+/// The rewrite this review started: its job, and for each of the job's
+/// items, the file it is and the issues it writes.
+struct Run {
+    id: usize,
+    progress: Arc<Progress>,
+    fix: Fix,
+    items: Vec<(usize, HashSet<usize>)>,
+    /// Still running, as of the last word from `Jobs`.
+    running: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -93,16 +122,11 @@ pub struct Cleanup {
     /// the folder's own list shows.
     deep: bool,
     scanning: bool,
-    /// Files done and files to do, while a fix is running.
-    applying: Option<(usize, usize)>,
-    /// Progress through the file being rewritten, in thousandths.
-    progress: Arc<AtomicU32>,
+    /// The latest fix, once one has been started.
+    run: Option<Run>,
     /// Ends the scan.
     cancel: Arc<AtomicBool>,
-    /// Ends the rewrite after the file in progress is put back as it was.
-    stop: Arc<AtomicBool>,
     scan: Option<Task<()>>,
-    rewrite: Option<Task<()>>,
     /// Keys go to the sheet while it is open: Escape closes, Return confirms.
     focus: FocusHandle,
 }
@@ -128,16 +152,59 @@ impl Cleanup {
             total: None,
             deep: false,
             scanning: true,
-            applying: None,
-            progress: Arc::new(AtomicU32::new(0)),
+            run: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            stop: Arc::new(AtomicBool::new(false)),
             scan: None,
-            rewrite: None,
             focus: cx.focus_handle(),
         };
+        cx.observe(&Jobs::global(cx), |this, _, cx| {
+            this.sync(cx);
+            cx.notify();
+        })
+        .detach();
         this.start_scan(cx);
         this
+    }
+
+    /// Whether this review's fix is running.
+    fn applying(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.running)
+    }
+
+    /// Brings each file's state up to date with the jobs: this review's
+    /// own, and any other that has taken one of its files on.
+    fn sync(&mut self, cx: &App) {
+        let jobs = Jobs::global(cx);
+        let jobs = jobs.read(cx);
+        if let Some(run) = &mut self.run {
+            run.running = jobs.is_running(run.id);
+            let items = run.progress.items(0, run.items.len());
+            for ((f, written), item) in run.items.iter().zip(items) {
+                self.files[*f].state = match item.stage {
+                    Stage::Active if run.running => FileState::Rewriting(match item.bytes_total {
+                        0 => 0.,
+                        total => item.bytes_done as f32 / total as f32,
+                    }),
+                    Stage::Waiting if run.running => FileState::Queued,
+                    // Stopped before it was done: as it was, and can be
+                    // fixed again.
+                    Stage::Waiting | Stage::Active | Stage::Skipped => FileState::Waiting,
+                    Stage::Done => FileState::Fixed(run.fix, written.clone()),
+                    Stage::Failed(reason) => FileState::Failed(reason.into()),
+                };
+            }
+        }
+        let ours: HashSet<usize> = self
+            .run
+            .iter()
+            .filter(|run| run.running)
+            .flat_map(|run| run.items.iter().map(|(f, _)| *f))
+            .collect();
+        for (f, file) in self.files.iter_mut().enumerate() {
+            if !ours.contains(&f) && file.open() && jobs.rewriting(&file.path).is_some() {
+                file.state = FileState::Elsewhere;
+            }
+        }
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
@@ -206,6 +273,7 @@ impl Cleanup {
                 let alive = this.update(cx, |this, cx| {
                     this.checked += count;
                     this.add(found);
+                    this.sync(cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -254,12 +322,13 @@ impl Cleanup {
             .collect();
     }
 
-    /// Issues still ticked in files that have not been fixed yet.
+    /// Issues still ticked in files that have not been fixed yet, and that
+    /// no job has in hand.
     fn chosen(&self) -> Vec<(usize, Vec<usize>)> {
         self.files
             .iter()
             .enumerate()
-            .filter(|(_, file)| !file.fixed())
+            .filter(|(_, file)| file.open())
             .filter_map(|(f, file)| {
                 let issues: Vec<usize> = (0..file.issues.len())
                     .filter(|i| !self.skipped.contains(&(f, *i)))
@@ -281,101 +350,80 @@ impl Cleanup {
             .count()
     }
 
-    /// Rewrites each chosen file in turn. One at a time: each is a full copy
-    /// of the file, and disks do not thank you for doing several at once.
-    /// Files found while this runs wait for the next round.
+    /// Starts a job that rewrites each chosen file in turn. The sheet shows
+    /// it while it is open; closing the sheet leaves it running. Files found
+    /// while this runs wait for the next round.
     fn apply(&mut self, cx: &mut Context<Self>) {
         let chosen = self.chosen();
         // The review is approved whole: not while rows can still arrive.
-        if chosen.is_empty() || self.applying.is_some() || self.scanning {
+        if chosen.is_empty() || self.applying() || self.scanning {
             return;
         }
         let fix = self.fix;
-        let jobs: Vec<(usize, HashSet<usize>, PathBuf, remux::Edits)> = chosen
-            .into_iter()
+        let names = chosen.iter().map(|(_, issues)| issues.len()).sum();
+        let files: Vec<(PathBuf, remux::Edits)> = chosen
+            .iter()
             .map(|(f, issues)| {
-                let file = &self.files[f];
+                let file = &self.files[*f];
                 let edits = titles::edits(issues.iter().map(|i| &file.issues[*i]), fix);
-                (f, issues.into_iter().collect(), file.path.clone(), edits)
+                (file.path.clone(), edits)
             })
             .collect();
-        self.stop.store(false, Ordering::Relaxed);
-        self.applying = Some((0, jobs.len()));
-        let (stop, progress) = (self.stop.clone(), self.progress.clone());
-
-        self.rewrite = Some(cx.spawn(async move |this, cx| {
-            for (done, (index, written, path, edits)) in jobs.into_iter().enumerate() {
-                progress.store(0, Ordering::Relaxed);
-                let alive = this.update(cx, |this, cx| {
-                    this.files[index].state = FileState::Rewriting;
-                    this.applying = this.applying.map(|(_, total)| (done, total));
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    return;
-                }
-                let (stop_flag, meter) = (stop.clone(), progress.clone());
-                let result = cx
-                    .background_spawn(async move {
-                        remux::rewrite(&path, &edits, &stop_flag, |fraction| {
-                            meter.store((fraction * 1000.) as u32, Ordering::Relaxed)
-                        })
-                    })
-                    .await;
-                let stopped = matches!(&result, Err(e) if e.is::<Cancelled>());
-                this.update(cx, |this, cx| {
-                    this.files[index].state = match result {
-                        // Only what was ticked was written; the rest stays as it was.
-                        Ok(()) => FileState::Fixed(fix, written),
-                        Err(_) if stopped => FileState::Waiting,
-                        Err(e) => FileState::Failed(format!("{e:#}").into()),
-                    };
-                    cx.notify();
-                })
-                .ok();
-                if stopped {
-                    break;
-                }
-            }
-            this.update(cx, |this, cx| {
-                this.applying = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
-    }
-
-    /// Stops the rewrite in progress; the file being written is left as it
-    /// was.
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        self.stop.store(true, Ordering::Relaxed);
-        cx.notify();
-    }
-
-    /// Ends the review. A rewrite has to be stopped first.
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if self.applying.is_some() {
+        let jobs = Jobs::global(cx);
+        let started = jobs.update(cx, |jobs, cx| {
+            jobs.rewrite(JobKind::FixNames { names }, files, cx)
+        });
+        let Some(started) = started else {
+            // Every file was taken by another job meanwhile.
+            self.sync(cx);
+            cx.notify();
             return;
+        };
+        // The job's items, in its order, as files and issues of this review.
+        let items = started
+            .files
+            .iter()
+            .filter_map(|path| {
+                let (f, issues) = chosen.iter().find(|(f, _)| &self.files[*f].path == path)?;
+                Some((*f, issues.iter().copied().collect()))
+            })
+            .collect();
+        self.run = Some(Run {
+            id: started.id,
+            progress: started.progress,
+            fix,
+            items,
+            running: true,
+        });
+        self.sync(cx);
+        cx.notify();
+    }
+
+    /// Stops this review's fix; the file in hand is left as it was.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            let id = run.id;
+            Jobs::global(cx).update(cx, |jobs, cx| jobs.cancel(id, cx));
         }
+    }
+
+    /// Ends the review. A fix that is running carries on in the background,
+    /// followed in the status bar.
+    fn close(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.stop.store(true, Ordering::Relaxed);
         cx.emit(CleanupEvent::Done);
     }
 
-    /// What Escape does: stop a rewrite, or close.
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        match self.applying {
-            Some(_) => self.stop(cx),
-            None => self.close(cx),
-        }
-    }
-
     /// What Return does when no control has focus: close a result with
-    /// nothing left to fix. Rewriting files is never one stray keystroke
-    /// away: it takes the Fix button, focused or clicked.
+    /// nothing left to fix, or send a running fix to the background, as
+    /// the default button does. Rewriting files is never one stray
+    /// keystroke away: it takes the Fix button, focused or clicked.
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.applying.is_some() || (self.scanning && self.rows.is_empty()) {
+        if self.applying() {
+            self.close(cx);
+            return;
+        }
+        if self.scanning && self.rows.is_empty() {
             return;
         }
         if self.chosen().is_empty() {
@@ -476,7 +524,8 @@ impl Cleanup {
     /// the names line up.
     fn render_rows(&self, identity: Pixels, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = Theme::of(cx).clone();
-        let busy = self.applying.is_some();
+        let busy = self.applying();
+        let jobs = Jobs::global(cx);
         let entity = cx.entity().downgrade();
         self.rows
             .iter()
@@ -487,10 +536,20 @@ impl Cleanup {
                     let state = div().id(("state", f));
                     let state = match &file.state {
                         FileState::Waiting => state,
-                        FileState::Rewriting => state.text_color(t.secondary_label).child(format!(
-                            "Rewriting… {:.0}%",
-                            self.progress.load(Ordering::Relaxed) as f32 / 10.
-                        )),
+                        FileState::Queued => state.text_color(t.secondary_label).child("Waiting"),
+                        FileState::Rewriting(fraction) => state
+                            .text_color(t.secondary_label)
+                            .child(format!("Rewriting… {}", format::percent(*fraction))),
+                        FileState::Elsewhere => match jobs.read(cx).rewriting(&file.path) {
+                            Some(_) => state
+                                .text_color(t.secondary_label)
+                                .child("Being rewritten")
+                                .tip("Another job is rewriting this file. It’s left out of this review.", None),
+                            None => state
+                                .text_color(t.secondary_label)
+                                .child("Changed elsewhere")
+                                .tip("This file was rewritten while the review was open. Clean up again to check it.", None),
+                        },
                         FileState::Fixed(..) => state.text_color(t.green).child("Fixed"),
                         FileState::Failed(message) => state
                             .min_w_0()
@@ -519,7 +578,7 @@ impl Cleanup {
                     // In a fixed file only what was written shows as fixed.
                     let (fix, ticked, locked) = match &file.state {
                         FileState::Fixed(fix, written) => (*fix, written.contains(&i), true),
-                        _ => (self.fix, !self.skipped.contains(&(f, i)), busy),
+                        _ => (self.fix, !self.skipped.contains(&(f, i)), busy || !file.open()),
                     };
                     // A ticked name is struck through and its new name
                     // reads as the result; an unticked one stays as is.
@@ -777,10 +836,6 @@ fn stream_identity(issue: &Issue, info: &MediaInfo) -> String {
 
 impl Render for Cleanup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.applying.is_some() {
-            // Keep the percentage moving while a file is rewritten.
-            window.request_animation_frame();
-        }
         let chosen = self.chosen();
         let names: usize = chosen.iter().map(|(_, issues)| issues.len()).sum();
         let this = cx.entity().downgrade();
@@ -793,7 +848,8 @@ impl Render for Cleanup {
         .status(self.status())
         .focus(&self.focus)
         .on_dismiss(move |_, cx| {
-            dismiss.update(cx, |this, cx| this.dismiss(cx)).ok();
+            // Escape closes; a running fix carries on in the background.
+            dismiss.update(cx, |this, cx| this.close(cx)).ok();
         })
         .on_confirm(move |_, cx| {
             confirm.update(cx, |this, cx| this.confirm(cx)).ok();
@@ -851,7 +907,7 @@ impl Render for Cleanup {
                     self.fix,
                     move |fix, _, cx| {
                         this.update(cx, |this, cx| {
-                            if this.applying.is_none() {
+                            if !this.applying() {
                                 this.fix = fix;
                                 cx.notify();
                             }
@@ -872,16 +928,32 @@ impl Render for Cleanup {
                 .children(self.render_rows(identity, cx)),
         );
 
-        if let Some((done, total)) = self.applying {
+        // While the fix runs: which file it is on, and either way out of
+        // the sheet. Running it in the background closes the sheet and
+        // leaves the job to the status bar's activity.
+        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            let detail = run.progress.detail();
+            let stopping = run.progress.cancelled();
+            let total = detail.items;
+            let at = detail.active.unwrap_or(detail.files_done as usize) + 1;
+            let note = match stopping {
+                true => "Stopping… The file in hand is left as it was.".to_owned(),
+                false => format!(
+                    "Rewriting file {} of {total}. It carries on if you close this.",
+                    at.min(total)
+                ),
+            };
             return sheet
-                .note(
-                    div()
-                        .font_features(theme::tabular())
-                        .child(format!("Rewriting file {} of {total}…", done + 1)),
+                .note(div().font_features(theme::tabular()).child(note))
+                .button(
+                    ui::Button::new("stop-cleanup", JobKind::FixNames { names: 0 }.stop_label())
+                        .disabled(stopping)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 )
                 .button(
-                    ui::Button::new("stop-cleanup", "Stop")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                    ui::Button::new("background-cleanup", "Run in Background")
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 );
         }
 

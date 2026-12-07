@@ -40,7 +40,7 @@ actions!(
         SortByDuration,
         SortBySize,
         SortByModified,
-        ShowTransfers,
+        ShowActivity,
         // Go
         GoBack,
         GoForward,
@@ -114,8 +114,8 @@ pub enum Needs {
     Forward,
     /// The folder has an enclosing folder.
     Parent,
-    /// A transfer is running or has a result to show.
-    Transfers,
+    /// A job is running or has a result to show.
+    Activity,
 }
 
 /// A command that shows a checkmark when its state is on.
@@ -157,9 +157,9 @@ pub struct Availability {
     pub back: bool,
     pub forward: bool,
     pub parent: bool,
-    /// A transfer is running or a retained receipt can be shown again
-    /// (`Devices::has_details`). False once the last receipt is dismissed.
-    pub transfers: bool,
+    /// A job is running or a retained receipt can be shown again
+    /// (`Jobs::has_details`). False once the last receipt is dismissed.
+    pub activity: bool,
     pub sidebar: bool,
     pub inspector: bool,
     pub hidden_files: bool,
@@ -180,7 +180,7 @@ impl Availability {
         back: true,
         forward: true,
         parent: true,
-        transfers: true,
+        activity: true,
         sidebar: false,
         inspector: false,
         hidden_files: false,
@@ -200,7 +200,7 @@ impl Availability {
             Needs::Back => self.back,
             Needs::Forward => self.forward,
             Needs::Parent => self.parent,
-            Needs::Transfers => self.transfers,
+            Needs::Activity => self.activity,
         }
     }
 
@@ -372,7 +372,7 @@ pub fn command_menus() -> Vec<CommandMenu> {
                 Toggle::HiddenFiles
             ),
             Entry::Separator,
-            cmd!(ShowTransfers, ShowTransfers, N::Transfers),
+            cmd!(ShowActivity, ShowActivity, N::Activity),
         ],
     });
     menus.push(CommandMenu {
@@ -527,14 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn show_transfers_follows_the_retained_receipt() {
+    fn show_activity_follows_the_retained_receipt() {
         let idle = Availability::default();
-        assert!(!idle.allows_action(&ShowTransfers));
+        assert!(!idle.allows_action(&ShowActivity));
         let receipt = Availability {
-            transfers: true,
+            activity: true,
             ..idle
         };
-        assert!(receipt.allows_action(&ShowTransfers));
+        assert!(receipt.allows_action(&ShowActivity));
         // Sorting never depends on what is listed or selected.
         for sort in [SortByVideo.boxed_clone(), SortByDuration.boxed_clone()] {
             assert!(idle.allows_action(sort.as_ref()));

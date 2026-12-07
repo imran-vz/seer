@@ -6,6 +6,7 @@ use crate::browser::{self, Browser, BrowserEvent, SidePanes, folder_name};
 use crate::cleanup::{self, Cleanup, CleanupEvent};
 use crate::devices::{Devices, Dragged};
 use crate::inspector::{Inspector, InspectorEvent};
+use crate::jobs::Jobs;
 use crate::native;
 use crate::platform::{self, Command, MenuPlacement, Side};
 use crate::preview::{Preview, PreviewEvent};
@@ -427,6 +428,9 @@ impl Workspace {
         // The sidebar lists devices as they come and go.
         let devices = Devices::global(cx);
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
+        // Show Activity follows what there is to show.
+        cx.observe(&Jobs::global(cx), |_, _, cx| cx.notify())
+            .detach();
 
         // Selection colours and titlebar dimming depend on whether the window
         // is key.
@@ -553,9 +557,9 @@ impl Workspace {
             back: browser.can_go_back(),
             forward: browser.can_go_forward(),
             parent: dir.parent().is_some(),
-            // Exactly what the activity popover can show: a running
-            // transfer or a receipt nobody has dismissed.
-            transfers: devices.has_details(),
+            // Exactly what the activity popover can show: a running job
+            // or a receipt nobody has dismissed.
+            activity: Jobs::global(cx).read(cx).has_details(),
             sidebar: panes.sidebar.is_some() || self.places_overlay,
             inspector: panes.inspector.is_some(),
             hidden_files: browser.show_hidden(),
@@ -864,8 +868,7 @@ impl Workspace {
         mode: Mode,
         cx: &mut Context<Self>,
     ) {
-        self.devices
-            .update(cx, |devices, cx| devices.transfer(sources, dest, mode, cx));
+        Jobs::global(cx).update(cx, |jobs, cx| jobs.transfer(sources, dest, mode, cx));
     }
 
     /// Opens the sheet reviewing stream names for everything under this
@@ -977,19 +980,17 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Opens the transfer details from the keyboard: running copies and
-    /// moves, or the last one's receipt.
-    fn show_transfers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the activity popover from the keyboard: running copies, moves
+    /// and rewrites, or the last one's receipt.
+    fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
             return;
         }
         self.close_places(false, window, cx);
-        let shown = self
-            .devices
-            .update(cx, |devices, cx| devices.show_details(cx));
+        let shown = Jobs::global(cx).update(cx, |jobs, cx| jobs.show_details(cx));
         if !shown {
             self.browser.update(cx, |browser, cx| {
-                browser.say("There are no copies or moves to show.", cx)
+                browser.say("Nothing is running, and nothing has finished lately.", cx)
             });
         }
     }
@@ -1913,10 +1914,12 @@ impl Render for Workspace {
             .when(can.allows(Needs::Items), |this| {
                 this.on_action(cx.listener(|this, _: &Find, window, cx| this.find(window, cx)))
             })
-            .when(can.allows(Needs::Transfers), |this| {
-                this.on_action(cx.listener(|this, _: &ShowTransfers, window, cx| {
-                    this.show_transfers(window, cx)
-                }))
+            .when(can.allows(Needs::Activity), |this| {
+                this.on_action(
+                    cx.listener(|this, _: &ShowActivity, window, cx| {
+                        this.show_activity(window, cx)
+                    }),
+                )
             })
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.toggle(Pane::Sidebar, window, cx)

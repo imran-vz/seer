@@ -5,6 +5,7 @@ mod chart;
 mod cleanup;
 mod devices;
 mod inspector;
+mod jobs;
 mod library;
 mod native;
 mod pictures;
@@ -44,6 +45,7 @@ fn main() {
             theme::apply(cx.window_appearance(), None, cx);
             Library::init(cx);
             devices::Devices::init(cx);
+            jobs::Jobs::init(cx);
 
             bind_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -141,7 +143,7 @@ fn bind_keys(cx: &mut App) {
     bind!(C::AnalyzeBitrate, AnalyzeBitrate, None);
     bind!(C::Find, Find, None);
     bind!(C::CleanUpStreamNames, CleanUpStreamNames, None);
-    bind!(C::ShowTransfers, ShowTransfers, None);
+    bind!(C::ShowActivity, ShowActivity, None);
     bind!(C::ContextMenu, ShowContextMenu, None);
     bind!(C::Copy, Copy, list);
     bind!(C::Paste, Paste, list);

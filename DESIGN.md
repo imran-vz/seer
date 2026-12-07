@@ -481,7 +481,7 @@ All in `ui.rs`; see its doc comments for signatures.
   Trash. Cmd-Shift-N new folder. Cmd-Shift-. toggles hidden files. Cmd-F
   search. Cmd-Opt-I inspector. Cmd-Opt-S sidebar. Cmd-R reveal in Finder.
   Cmd-B analyse bit rate. Cmd-Shift-K clean up stream names. Cmd-Shift-J
-  shows transfers. Ctrl-Return opens the focused row's context menu
+  shows activity. Ctrl-Return opens the focused row's context menu
   (Shift+F10 or the Menu key elsewhere).
 - **Quick Look.** Space opens a preview of the lead selected row and
   Space or Escape closes it. While it is open the arrows (and Home, End)
@@ -494,7 +494,7 @@ All in `ui.rs`; see its doc comments for signatures.
 - **Menus.** App and Window (Mac only), File, Edit, View, Go, from one table
   (`actions::command_menus`). Unavailable items are disabled, not hidden,
   from one `actions::Availability` (selection, clipboard, history, Clean Up
-  eligibility, transfers) that the Main Menu, the context menu and the
+  eligibility, activity) that the Main Menu, the context menu and the
   window's action handlers all read; each command names what it
   `actions::Needs`. On the Mac, AppKit greys out a menu-bar item whose
   action has no handler, so a view registers a command's handler only
@@ -506,8 +506,8 @@ All in `ui.rs`; see its doc comments for signatures.
   sort whose header has folded at a narrow width can still be seen,
   chosen and reversed from the keyboard. "About Seer" opens a compact sheet (name, version, the
   one-line description, `actions::APP`): first in the app menu on the Mac,
-  last in the Main Menu elsewhere. View has "Show Transfers", enabled only
-  while a transfer runs or a receipt is retained (`Devices::has_details`);
+  last in the Main Menu elsewhere. View has "Show Activity", enabled only
+  while a job runs or a receipt is retained (`Jobs::has_details`);
   dismissing the last receipt disables it.
   Commands that need more input end with an ellipsis. Wording comes from
   `platform::label`; the folder chooser is "Open Folder…" in the menu and
@@ -586,9 +586,15 @@ All in `ui.rs`; see its doc comments for signatures.
   before anything is truncated. Clean Up is live: one eligibility rule,
   re-evaluated on every listing, enables the toolbar button, the command,
   the folder context menu and the Main Menu item; it is disabled in a
-  folder with no videos. Keyboard: see Sheet.
+  folder with no videos. **Fix starts a job** (see Jobs): the sheet then
+  shows each file's progress ("Waiting", "Rewriting… 34%", "Fixed", "Not
+  changed" with its reason) and offers "Stop Rewrite" beside the default
+  "Run in Background", which closes the sheet with the job still running;
+  Escape and Return do the same. Keyboard: see Sheet.
 - **Modality.** Sheets for a task on the current window (bulk rename, stream
-  cleanup). Popovers for transient detail (jobs). Alerts only for destructive
+  cleanup). Popovers for transient detail (jobs). A sheet that starts a job
+  is a view of it, never its owner: closing the sheet leaves the job
+  running. Alerts only for destructive
   or failed actions, with verb-labelled buttons. Settings is its own window
   and applies immediately.
 - **Motion.** 0.2s ease-out for pane collapse and disclosure; tooltips after
@@ -599,23 +605,34 @@ All in `ui.rs`; see its doc comments for signatures.
   taken name arrives as "name 2". A device has no Trash, so deleting there
   asks first. Media on a device is not probed; copy it to the computer to
   inspect it.
-- **Jobs.** Non-modal. One status-bar trigger ("Copying 4 items · 44%" with a
-  slim bar and a chevron that says it opens) opens the activity popover: one
-  row per item with its state at the trailing edge, counts labelled ("4
-  items, 6 files"), inline errors, and a labelled Small "Stop Copy" (or
-  "Stop Move") button. No circled X means stop. A finished transfer reads
-  "6.38 GB · 4 items, 6 files". On completion the status bar keeps a check
-  and "Copied 4 items to Archive" for 4 seconds; a failed or stopped result
-  keeps a visible cue in the status bar until dismissed, even beside a
-  newer job. View → Show Transfers (Cmd-Shift-J, Ctrl-J elsewhere) opens
-  the details from the keyboard whenever a transfer runs or a receipt is
-  retained, including the last finished one after its notice expires.
-  **The receipt stays findable**: once the notice has gone, while the last
-  receipt is kept, the status bar's trigger stays as a quiet "Last
-  Transfer" in `secondary_label` with its chevron (S4-5), and opens the
-  same details. Every ended transfer can be dismissed there, a success
-  too; dismissing the last receipt takes the entry away and returns focus
-  to where it was.
+- **Jobs.** Long work that changes files is a job: copies and moves, and
+  rewrites in place (Clean Up's fixes, Remove Streams, the inspector's name
+  fixes). Every job is owned by `Jobs`, not by the view that started it,
+  reports through one `seer_core::job::Progress` (items, each with a stage,
+  bytes and a reason when it fails) and is shown the same way. Non-modal.
+  One status-bar trigger ("Copying 4 items · 44%", "Fixing 6 names · 12%",
+  "2 jobs · 30%", with a slim bar and a chevron that says it opens) opens
+  the activity popover: one block per job, one row per item with its state
+  at the trailing edge, counts labelled ("4 items, 6 files"; a rewrite
+  counts files), inline errors, and a labelled Small stop button: "Stop
+  Copy", "Stop Move", or "Stop Rewrite", which leaves the file in hand as
+  it was. No circled X means stop. A finished transfer reads "6.38 GB · 4
+  items, 6 files". On completion the status bar keeps a check and "Copied
+  4 items to Archive" ("Fixed 6 names in 3 files") for 4 seconds; a failed
+  or stopped result keeps a visible cue in the status bar until dismissed,
+  even beside a newer job. View → Show Activity (Cmd-Shift-J, Ctrl-J
+  elsewhere) opens the details from the keyboard whenever a job runs or a
+  receipt is retained, including the last finished one after its notice
+  expires. **The receipt stays findable**: once the notice has gone, while
+  the last receipt is kept, the status bar's trigger stays as a quiet
+  "Recent Activity" in `secondary_label` with its chevron (S4-5), and opens
+  the same details. Every ended job can be dismissed there, a success too;
+  dismissing the last receipt takes the entry away and returns focus to
+  where it was. **One job per file**: a file being rewritten is locked
+  everywhere else. The inspector shows its progress and its job's stop
+  button wherever the job was started; Clean Up shows it as "Being
+  rewritten" and leaves it out. A rewrite that fails leaves its reason
+  beside the file in the inspector until the file is rewritten again.
 - **Location.** With the search field active at tight widths, the current
   folder's crumb keeps enough room to be read and the parent folders stay
   reachable (the "…" menu remains). When a menu, popover or
@@ -649,7 +666,7 @@ reads it again whenever it becomes active, so a change in System Settings
 is picked up.
 
 **Every surface uses the resolved font.** Measured text, sheets, tooltips,
-the transfer details and the label that follows a drag all take
+the activity details and the label that follows a drag all take
 `theme::font` (the first installed family of `platform::Chrome::fonts`);
 nothing names the compile-time `theme::FONT` at a call site.
 
@@ -697,7 +714,7 @@ are designed, not verified.
 | Rename / open / trash | Return / Cmd-Down / Cmd-Delete | F2 / Enter / Delete | F2 / Enter / Delete |
 | Back / forward / up | Cmd-[ / Cmd-] / Cmd-Up | Alt-Left / Alt-Right / Alt-Up | Alt-Left / Alt-Right / Alt-Up |
 | Hidden files / sidebar / inspector | Cmd-Shift-. / Cmd-Opt-S / Cmd-Opt-I | Ctrl-H / F9 / Alt-Enter | Ctrl-H / F9 / Alt-Enter |
-| Show Transfers | Cmd-Shift-J | Ctrl-J | Ctrl-J |
+| Show Activity | Cmd-Shift-J | Ctrl-J | Ctrl-J |
 | Open the Main Menu | — (menu bar) | F10, or Alt alone | F10, or Alt alone |
 | Open the focused row's context menu | Ctrl-Return | Shift+F10, or the Menu key | Shift+F10, or the Menu key |
 | Scroll bars | System setting (AppKit scroller style) | System setting | System setting |

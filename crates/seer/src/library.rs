@@ -7,7 +7,6 @@ use seer_core::cache::Cache;
 use seer_core::fingerprint::fingerprint;
 use seer_core::fs::Entry;
 use seer_core::probe::{self, MediaInfo};
-use seer_core::remux;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,13 +29,6 @@ pub enum Bitrate {
     Idle,
     Running(Arc<Progress>),
     Ready(Arc<Analysis>),
-    Failed(SharedString),
-}
-
-/// Removal of streams from a file.
-#[derive(Clone)]
-pub enum Prune {
-    Running(Arc<Progress>),
     Failed(SharedString),
 }
 
@@ -70,10 +62,8 @@ pub struct Library {
     cache: Option<Arc<Cache>>,
     probes: HashMap<PathBuf, (Stamp, Probe)>,
     bitrates: HashMap<PathBuf, Bitrate>,
-    prunes: HashMap<PathBuf, Prune>,
     scan: Option<Task<()>>,
     analyses: HashMap<PathBuf, Task<()>>,
-    removals: HashMap<PathBuf, Task<()>>,
 }
 
 struct GlobalLibrary(Entity<Library>);
@@ -92,10 +82,8 @@ impl Library {
             cache,
             probes: HashMap::new(),
             bitrates: HashMap::new(),
-            prunes: HashMap::new(),
             scan: None,
             analyses: HashMap::new(),
-            removals: HashMap::new(),
         });
         cx.set_global(GlobalLibrary(library));
     }
@@ -254,80 +242,17 @@ impl Library {
         }
     }
 
-    pub fn prune(&self, path: &Path) -> Option<Prune> {
-        self.prunes.get(path).cloned()
-    }
-
-    /// Rewrites the file without the given streams. The original goes to the
-    /// Trash once the new file is complete.
-    pub fn remove_streams(&mut self, path: &Path, remove: Vec<usize>, cx: &mut Context<Self>) {
-        self.rewrite(
-            path,
-            remux::Edits {
-                remove,
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Rewrites the file with `edits` applied, without re-encoding.
-    pub fn rewrite(&mut self, path: &Path, edits: remux::Edits, cx: &mut Context<Self>) {
-        if matches!(self.prune(path), Some(Prune::Running(_))) || edits.is_empty() {
-            return;
-        }
-        let progress = Progress::new();
-        self.prunes
-            .insert(path.to_owned(), Prune::Running(progress.clone()));
-
-        let path = path.to_owned();
-        let task = cx.spawn({
-            let path = path.clone();
-            async move |this, cx| {
-                let work = path.clone();
-                let result = cx
-                    .background_spawn(async move {
-                        remux::rewrite(&work, &edits, &progress.cancel, |fraction| {
-                            progress.set(fraction)
-                        })
-                    })
-                    .await;
-                this.update(cx, |this, cx| {
-                    this.removals.remove(&path);
-                    match result {
-                        Ok(()) => {
-                            // The file is new: forget what was known about the old one.
-                            this.prunes.remove(&path);
-                            this.bitrates.remove(&path);
-                            this.probes.remove(&path);
-                        }
-                        Err(e) if e.is::<bitrate::Cancelled>() => {
-                            this.prunes.remove(&path);
-                        }
-                        Err(e) => {
-                            this.prunes
-                                .insert(path.clone(), Prune::Failed(format!("{e:#}").into()));
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            }
-        });
-        self.removals.insert(path, task);
+    /// Lets go of what was known about a file that has been rewritten, so
+    /// it is read afresh.
+    pub fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.bitrates.remove(path);
+        self.probes.remove(path);
         cx.notify();
     }
 
-    pub fn cancel_prune(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Some(Prune::Running(progress)) = self.prune(path) {
-            progress.cancel.store(true, Ordering::Relaxed);
-            cx.notify();
-        }
-    }
-
-    /// Number of analyses and rewrites in progress.
-    pub fn running_jobs(&self) -> usize {
-        self.analyses.len() + self.removals.len()
+    /// Number of bit-rate analyses in progress.
+    pub fn analyses(&self) -> usize {
+        self.analyses.len()
     }
 }
 

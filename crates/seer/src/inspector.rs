@@ -28,8 +28,8 @@
 
 use crate::browser::{display_path, folder_name};
 use crate::chart::{self, PlotBounds, Readout, bitrate_chart};
-use crate::devices::Devices;
-use crate::library::{Bitrate, Library, Probe, Prune};
+use crate::jobs::{Jobs, Kind as JobKind};
+use crate::library::{Bitrate, Library, Probe};
 use crate::platform::{self, Command};
 use crate::theme::{self, Theme, size, text};
 use crate::ui::Tip as _;
@@ -43,9 +43,11 @@ use seer_core::bitrate::Analysis;
 use seer_core::format;
 use seer_core::fs::Entry;
 use seer_core::fs::Kind;
+use seer_core::job::Stage;
 use seer_core::naming;
 use seer_core::probe::{MediaInfo, Stream, StreamKind};
 use seer_core::recommend;
+use seer_core::remux::Edits;
 use seer_core::titles;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -131,13 +133,10 @@ impl Inspector {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let library = Library::global(cx);
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
-        // A copy into the folder shown changes what its summary says.
-        cx.observe(&Devices::global(cx), |this, _, cx| {
-            if this.items.is_empty() {
-                cx.notify();
-            }
-        })
-        .detach();
+        // A copy into the folder shown changes what its summary says, and a
+        // rewrite of the file shown moves its progress on.
+        cx.observe(&Jobs::global(cx), |_, _, cx| cx.notify())
+            .detach();
         let chart_focus = cx.focus_handle().tab_stop(true);
         // A readout chosen from the keyboard belongs to the chart's focus.
         cx.on_blur(&chart_focus, window, |this, _, cx| {
@@ -813,8 +812,17 @@ impl Inspector {
         let Some(info) = library.info(&entry.path).cloned() else {
             return body.child(note("Reading media information…", cx));
         };
-        let prune = library.prune(&entry.path);
-        let running = matches!(prune, Some(Prune::Running(_)));
+        // A rewrite of this file, from here or from Clean Up, runs as a job;
+        // this shows it wherever it was started.
+        let jobs = Jobs::global(cx);
+        let (rewriting, failure) = {
+            let jobs = jobs.read(cx);
+            let rewriting = jobs
+                .rewriting(&entry.path)
+                .map(|(job, item)| (job.id, job.kind, job.files.len(), item));
+            (rewriting, jobs.failure(&entry.path).cloned())
+        };
+        let running = rewriting.is_some();
         // Indexes can outlive a rewrite of the file; ignore any that no longer exist.
         let unwanted: Vec<usize> = info
             .streams
@@ -913,37 +921,46 @@ impl Inspector {
             .collect::<Vec<_>>();
 
         let path = entry.path.clone();
-        let action = match prune {
-            Some(Prune::Running(progress)) => div()
-                .flex()
-                .flex_col()
-                .gap(size::GAP)
-                .child(ui::progress_bar(progress.fraction(), cx))
-                .child(note(
-                    format!("Rewriting the file… {:.0}%", progress.fraction() * 100.),
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .child(ui::Button::new("cancel-prune", "Cancel").small().on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.library
-                                    .update(cx, |library, cx| library.cancel_prune(&path, cx));
-                            }),
-                        )),
-                ),
-            _ => {
+        let action = match rewriting {
+            Some((id, kind, files, item)) => {
+                let fraction = match item.bytes_total {
+                    0 => 0.,
+                    total => item.bytes_done as f32 / total as f32,
+                };
+                // Stop ends the whole job, so say so when it holds more
+                // files than this one.
+                let state = match (&item.stage, files) {
+                    (Stage::Waiting, _) => "Waiting for the files before it…".to_owned(),
+                    (_, 1) => format!("Rewriting the file… {}", format::percent(fraction)),
+                    (_, n) => format!(
+                        "Rewriting the file… {} · one of {n} files in this job",
+                        format::percent(fraction)
+                    ),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(size::GAP)
+                    .child(ui::progress_bar(fraction, cx))
+                    .child(note(state, cx))
+                    .child(
+                        div().flex().child(
+                            ui::Button::new("stop-rewrite", kind.stop_label())
+                                .small()
+                                .on_click(move |_, _, cx| {
+                                    jobs.update(cx, |jobs, cx| jobs.cancel(id, cx))
+                                }),
+                        ),
+                    )
+            }
+            None => {
                 let label = match unwanted.len() {
                     0 => "Remove Streams".to_owned(),
                     n => format!("Remove {}", format::count(n, "Stream")),
                 };
                 let enabled = !unwanted.is_empty() && keeps_something;
                 let remove = unwanted.clone();
-                let failed = match prune {
-                    Some(Prune::Failed(message)) => Some(message),
-                    _ => None,
-                };
+                let failed = failure;
                 // The consequence sits directly above the button it belongs to.
                 let consequence = match keeps_something {
                     true => note(
@@ -976,9 +993,15 @@ impl Inspector {
                                     // Only what is shown as marked: never an
                                     // index left over from before a rewrite.
                                     this.unwanted.clear();
-                                    let remove = remove.clone();
-                                    this.library.update(cx, |library, cx| {
-                                        library.remove_streams(&path, remove, cx)
+                                    let edits = Edits {
+                                        remove: remove.clone(),
+                                        ..Default::default()
+                                    };
+                                    let kind = JobKind::RemoveStreams {
+                                        streams: remove.len(),
+                                    };
+                                    Jobs::global(cx).update(cx, |jobs, cx| {
+                                        jobs.rewrite(kind, vec![(path.clone(), edits)], cx)
                                     });
                                     cx.notify();
                                 })),
@@ -1080,18 +1103,15 @@ impl Inspector {
             let [entry] = self.items.as_slice() else {
                 return None;
             };
-            let fix_button = |id: &'static str,
-                              label: &'static str,
-                              fix: titles::Fix,
-                              cx: &mut Context<Self>| {
+            let fix_button = |id: &'static str, label: &'static str, fix: titles::Fix| {
                 let (path, edits) = (entry.path.clone(), titles::edits(&names, fix));
+                let kind = JobKind::FixNames { names: names.len() };
                 ui::Button::new(id, label)
                     .small()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.library
-                            .update(cx, |library, cx| library.rewrite(&path, edits.clone(), cx));
-                        cx.notify();
-                    }))
+                    .on_click(move |_, _, cx| {
+                        let files = vec![(path.clone(), edits.clone())];
+                        Jobs::global(cx).update(cx, |jobs, cx| jobs.rewrite(kind, files, cx));
+                    })
             };
             let changes = names.iter().map(|issue| {
                 div()
@@ -1124,13 +1144,11 @@ impl Inspector {
                                 "names-standard",
                                 "Use Standard Names",
                                 titles::Fix::Standard,
-                                cx,
                             ))
                             .child(fix_button(
                                 "names-remove",
                                 "Remove Names",
                                 titles::Fix::Remove,
-                                cx,
                             )),
                     ),
             );
@@ -1369,18 +1387,13 @@ impl Inspector {
         let name = folder_name(&folder.dir);
         let icon = || header_icon(&folder.dir, true, cx);
         let pane = self.width();
-        let incoming = Devices::global(cx)
-            .read(cx)
-            .transfers()
-            .iter()
-            .find(|transfer| transfer.dest == folder.dir)
-            .map(|transfer| {
-                let verb = match transfer.mode {
-                    seer_core::transfer::Mode::Copy => "copied",
-                    seer_core::transfer::Mode::Move => "moved",
-                };
-                arrival(&transfer.progress.detail(), &transfer.arriving(), verb)
-            });
+        let incoming = Jobs::global(cx).read(cx).incoming(&folder.dir).map(|job| {
+            let verb = match job.kind {
+                JobKind::Move => "moved",
+                _ => "copied",
+            };
+            arrival(&job.progress.detail(), &job.arriving(), verb)
+        });
         let Some(entries) = &folder.entries else {
             return summary_pane("folder-summary")
                 .child(header(
@@ -1587,7 +1600,7 @@ fn whole_folder(items: usize) -> String {
 /// when no data is read (a device moving its own files), and only finished
 /// files are said to have arrived. Before anything is sized, `pending`
 /// ("Copying 4 items here…").
-fn arrival(detail: &seer_core::transfer::Detail, pending: &str, verb: &str) -> Vec<String> {
+fn arrival(detail: &seer_core::job::Detail, pending: &str, verb: &str) -> Vec<String> {
     let files = (detail.files_total > 1)
         .then(|| format!("{} of {} files", detail.files_done, detail.files_total));
     match (detail.bytes_total, detail.files_total) {
@@ -1824,13 +1837,6 @@ impl Render for Inspector {
         let media = entry.kind.is_probeable() && !seer_core::mtp::is_device_path(&entry.path);
         let tab = if media { self.tab } else { Tab::Info };
         let probe = self.library.read(cx).probe(&entry.path).cloned();
-        if matches!(
-            self.library.read(cx).prune(&entry.path),
-            Some(Prune::Running(_))
-        ) {
-            // Keep repainting while the worker advances.
-            window.request_animation_frame();
-        }
         let this = cx.entity().downgrade();
         // One tab stop; Left and Right move between the tabs (`ui::tabs`).
         let tabs = ui::tabs(
@@ -2636,8 +2642,8 @@ mod tests {
     use gpui_kit::px;
     use seer_core::format;
     use seer_core::fs::Kind;
+    use seer_core::job::Detail;
     use seer_core::probe::{Stream, StreamFlags, StreamKind};
-    use seer_core::transfer::Detail;
     use std::path::MAIN_SEPARATOR as S;
 
     #[test]

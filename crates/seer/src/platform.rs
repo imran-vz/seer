@@ -289,7 +289,7 @@ pub enum Command {
     MoveToFirst,
     MoveToLast,
     AnalyzeBitrate,
-    ShowTransfers,
+    ShowActivity,
     /// Shows the selected file at the size of the window, and closes it.
     QuickLook,
     /// Opens the "Main Menu" button's menu (Windows and GNOME).
@@ -351,7 +351,7 @@ pub fn label(command: Command) -> &'static str {
         MoveToFirst => "First Item",
         MoveToLast => "Last Item",
         AnalyzeBitrate => "Analyse Bit Rate",
-        ShowTransfers => "Show Transfers",
+        ShowActivity => "Show Activity",
         MainMenu => "Main Menu",
         ContextMenu => "Show Context Menu",
     }
@@ -454,7 +454,7 @@ pub fn keys(command: Command, os: Os) -> &'static [&'static str] {
         // PowerToys Peek take Space too.
         QuickLook => pick(mac, &["space", "cmd-y"], &["space"]),
         // Browsers' Downloads: Ctrl-J; ⇧⌘J is free in Finder.
-        ShowTransfers => pick(mac, &["shift-cmd-j"], &["ctrl-j"]),
+        ShowActivity => pick(mac, &["shift-cmd-j"], &["ctrl-j"]),
         // There is no Main Menu on the Mac: the menu bar has the commands.
         MainMenu => pick(mac, &[], &["f10"]),
         // GNOME and Windows: Shift+F10 or the Menu key on the focused item.
@@ -620,7 +620,7 @@ mod tests {
             GoBack,
             GoForward,
             AnalyzeBitrate,
-            ShowTransfers,
+            ShowActivity,
         ] {
             for keys in keys(command, Os::Mac) {
                 assert!(!format_keys(keys, Os::Mac).is_empty(), "{command:?}");

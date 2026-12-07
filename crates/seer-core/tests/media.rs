@@ -251,6 +251,48 @@ fn retitles_streams_without_touching_their_data() {
 }
 
 #[test]
+fn a_batch_of_rewrites_reports_each_file() {
+    use seer_core::job::{Progress, Stage};
+    use seer_core::remux::{Edits, rewrite_all};
+    seer_core::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // A success would send the original to the real Trash, so only the
+    // ways a batch ends early are tried here.
+    let broken = dir.path().join("broken.mkv");
+    std::fs::write(&broken, b"not a video").unwrap();
+    let edits = Edits {
+        container_title: Some(None),
+        ..Default::default()
+    };
+    let files = vec![(broken.clone(), edits.clone()), (broken.clone(), edits)];
+
+    // A file that can't be rewritten fails alone; the next is still tried.
+    let progress = Progress::default();
+    let outcome = rewrite_all(&files, &progress);
+    assert_eq!(outcome.done, 0);
+    assert_eq!(outcome.failed.len(), 2);
+    assert!(!outcome.cancelled);
+    let items = progress.items(0, 2);
+    assert!(matches!(items[0].stage, Stage::Failed(_)), "{items:?}");
+    assert_eq!(items[0].name, "broken.mkv");
+    assert!((progress.fraction() - 1.).abs() < f32::EPSILON);
+    assert_eq!(std::fs::read(&broken).unwrap(), b"not a video");
+
+    // Stopped before it starts, nothing is begun.
+    let stopped = Progress::default();
+    stopped.cancel();
+    let outcome = rewrite_all(&files, &stopped);
+    assert!(outcome.cancelled);
+    assert!(outcome.failed.is_empty());
+    assert!(
+        stopped
+            .items(0, 2)
+            .iter()
+            .all(|item| item.stage == Stage::Waiting)
+    );
+}
+
+#[test]
 fn stills_spread_across_a_video_and_keep_its_shape() {
     seer_core::init().unwrap();
     let dir = tempfile::tempdir().unwrap();

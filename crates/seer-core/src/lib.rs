@@ -11,6 +11,7 @@ pub mod format;
 pub mod frames;
 pub mod fs;
 pub mod highlight;
+pub mod job;
 pub mod mtp;
 pub mod naming;
 pub mod preview;

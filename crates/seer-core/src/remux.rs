@@ -2,6 +2,7 @@
 //! as they are, so nothing is re-encoded and quality is untouched.
 
 use crate::bitrate::Cancelled;
+use crate::job;
 use anyhow::{Context, Result, bail};
 use ff::ffi;
 use ffmpeg_the_third as ff;
@@ -246,6 +247,63 @@ pub fn rewrite(
         return Err(e).context("could not move the original to the Trash");
     }
     std::fs::rename(&temporary, path).context("could not put the new file in place")
+}
+
+/// Applies each file's edits in place, in turn, as one job: an item per
+/// file on `progress`, measured in the bytes of each file read. One at a
+/// time, since each is a full copy of its file and disks do not thank you
+/// for several at once. Once `progress` is stopped, the file in hand is
+/// left as it was and the rest are not begun.
+pub fn rewrite_all(files: &[(PathBuf, Edits)], progress: &job::Progress) -> job::Outcome {
+    let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+    progress.list(&paths);
+    let sizes: Vec<u64> = paths
+        .iter()
+        .map(|path| std::fs::metadata(path).map_or(0, |meta| meta.len()))
+        .collect();
+    for (index, size) in sizes.iter().enumerate() {
+        progress.size(index, *size, 1);
+    }
+    let mut outcome = job::Outcome::default();
+    for (index, (path, edits)) in files.iter().enumerate() {
+        if progress.cancelled() {
+            outcome.cancelled = true;
+            break;
+        }
+        let name = crate::mtp::name_of(path);
+        progress.stage(index, job::Stage::Active);
+        progress.begin_file(&name);
+        // Bytes counted so far for this file, so its share is counted once.
+        let mut counted = 0u64;
+        let size = sizes[index];
+        let result = rewrite(path, edits, progress.stop_flag(), |fraction| {
+            let now = (f64::from(fraction) * size as f64) as u64;
+            if now > counted {
+                progress.add(now - counted);
+                counted = now;
+            }
+        });
+        match result {
+            Err(e) if e.is::<Cancelled>() => {
+                progress.stage(index, job::Stage::Waiting);
+                outcome.cancelled = true;
+                break;
+            }
+            result => {
+                // Done or not, the file has been dealt with: the bar moves on.
+                progress.add(size.saturating_sub(counted));
+                progress.end_files(1);
+                match result {
+                    Ok(()) => {
+                        progress.stage(index, job::Stage::Done);
+                        outcome.done += 1;
+                    }
+                    Err(e) => outcome.fail(progress, index, name, &e),
+                }
+            }
+        }
+    }
+    outcome
 }
 
 /// A hidden path next to `path` with the same extension, so FFmpeg picks the
