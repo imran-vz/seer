@@ -146,6 +146,12 @@ fn copy(
         .context("could not write the output header")?;
     // The muxer may have changed time bases while writing the header.
     let time_bases: Vec<_> = target.streams().map(|s| s.time_base()).collect();
+    // Whether this container lets two packets of a stream share a decode
+    // time (Matroska does; MP4 doesn't).
+    // SAFETY: `target` is open and its output format outlives it.
+    let shared_dts = unsafe { (*(*target.as_ptr()).oformat).flags } & ffi::AVFMT_TS_NONSTRICT != 0;
+    // The last decode time written to each output stream.
+    let mut last_dts: Vec<Option<i64>> = vec![None; kept];
 
     let mut count = 0u64;
     let mut last_report = -1.0f32;
@@ -171,6 +177,12 @@ fn copy(
         }
 
         packet.rescale_ts(from, time_bases[index]);
+        let (pts, dts) = settle(packet.pts(), packet.dts(), last_dts[index], shared_dts);
+        packet.set_pts(pts);
+        packet.set_dts(dts);
+        if dts.is_some() {
+            last_dts[index] = dts;
+        }
         packet.set_position(-1);
         packet.set_stream(index);
         packet
@@ -182,6 +194,39 @@ fn copy(
         .context("could not finish the output")?;
     progress(1.0);
     Ok(())
+}
+
+/// Timestamps (presentation, decode) for a packet that the muxer accepts,
+/// given the last decode time written to its stream.
+///
+/// Matroska stores only presentation times, so the demuxer has to work out
+/// decode times, and in a stream with B-frames it leaves the first few
+/// after a key frame unset. Handed on as they are, the muxer guesses them,
+/// and the next real one can come out earlier than its guess, which it
+/// refuses. A missing decode time becomes the last one, or the next after
+/// it in a container where two may not be equal; never later than the
+/// packet is shown. Presentation times are left alone unless a decode time
+/// that would otherwise run backwards forces them up, as `ffmpeg` does.
+fn settle(
+    pts: Option<i64>,
+    dts: Option<i64>,
+    last: Option<i64>,
+    shared: bool,
+) -> (Option<i64>, Option<i64>) {
+    let Some(last) = last else {
+        // The stream's first packet sets the pace.
+        return (pts, dts.or(pts));
+    };
+    let floor = if shared { last } else { last + 1 };
+    // A packet can't be decoded after it is shown.
+    let wanted = match (dts, pts) {
+        (Some(dts), Some(pts)) => dts.min(pts),
+        (Some(dts), None) => dts,
+        (None, Some(pts)) => floor.min(pts),
+        (None, None) => floor,
+    };
+    let dts = wanted.max(floor);
+    (pts.map(|pts| pts.max(dts)), Some(dts))
 }
 
 /// Applies `edits` to a file in place.
@@ -215,4 +260,86 @@ fn sibling(path: &Path) -> PathBuf {
         name = format!("{name}.{}", ext.to_string_lossy());
     }
     path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle;
+
+    /// Runs packets through `settle` as `copy` does, keeping the last
+    /// decode time per stream.
+    fn settled(packets: &[(i64, Option<i64>)], shared: bool) -> Vec<(i64, i64)> {
+        let mut last = None;
+        packets
+            .iter()
+            .map(|&(pts, dts)| {
+                let (pts, dts) = settle(Some(pts), dts, last, shared);
+                last = dts;
+                (pts.unwrap(), dts.unwrap())
+            })
+            .collect()
+    }
+
+    fn valid(packets: &[(i64, i64)], shared: bool) -> bool {
+        packets.iter().all(|(pts, dts)| dts <= pts)
+            && packets.windows(2).all(|pair| match shared {
+                true => pair[0].1 <= pair[1].1,
+                false => pair[0].1 < pair[1].1,
+            })
+    }
+
+    #[test]
+    fn b_frames_without_decode_times_keep_their_presentation_times() {
+        // The first packets of a Matroska HEVC stream with B-frames, as
+        // the demuxer gives them: the decode times after the key frame are
+        // missing, and the first real one is earlier than a guess would be.
+        let dorothy = [
+            (0, Some(0)),
+            (167, None),
+            (83, None),
+            (82, Some(82)),
+            (125, Some(83)),
+            (333, Some(125)),
+        ];
+        let mandaadi = [
+            (0, Some(0)),
+            (667, None),
+            (333, None),
+            (167, None),
+            (124, None),
+            (124, Some(124)),
+            (125, Some(124)),
+        ];
+        for packets in [&dorothy[..], &mandaadi[..]] {
+            let out = settled(packets, true);
+            assert!(valid(&out, true), "{out:?}");
+            let shown: Vec<i64> = out.iter().map(|(pts, _)| *pts).collect();
+            let given: Vec<i64> = packets.iter().map(|(pts, _)| *pts).collect();
+            assert_eq!(shown, given, "presentation times moved");
+        }
+    }
+
+    #[test]
+    fn decode_times_never_run_backwards() {
+        let packets = [(0, Some(0)), (10, Some(10)), (12, Some(5)), (20, None)];
+        let shared = settled(&packets, true);
+        assert!(valid(&shared, true), "{shared:?}");
+        assert_eq!(shared[2], (12, 10));
+        let strict = settled(&packets, false);
+        assert!(valid(&strict, false), "{strict:?}");
+        assert_eq!(strict[2], (12, 11));
+    }
+
+    #[test]
+    fn a_decode_time_after_presentation_is_pulled_back() {
+        assert_eq!(
+            settle(Some(40), Some(50), Some(30), true),
+            (Some(40), Some(40))
+        );
+        // When nothing else fits, presentation moves up to the floor.
+        assert_eq!(
+            settle(Some(20), None, Some(30), false),
+            (Some(31), Some(31))
+        );
+    }
 }
