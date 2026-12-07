@@ -136,6 +136,30 @@ pub fn trash(paths: &[PathBuf]) -> anyhow::Result<()> {
     Ok(context.delete_all(paths)?)
 }
 
+/// Whether the disk mounted at `path` is one the system keeps out of sight,
+/// such as the Recovery volume macOS mounts while it stages an update.
+/// Finder leaves these out, and so should anything listing disks.
+#[cfg(target_os = "macos")]
+pub fn hidden_volume(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` is written before it is read.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let flags = unsafe { stat.assume_init() }.f_flags;
+    flags & libc::MNT_DONTBROWSE as u32 != 0
+}
+
+/// Whether the disk mounted at `path` is one the system keeps out of sight.
+#[cfg(not(target_os = "macos"))]
+pub fn hidden_volume(_path: &Path) -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Name,
@@ -318,6 +342,15 @@ fn take_number(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn hidden_volumes() {
+        // macOS mounts its swap volume out of sight, like Recovery.
+        assert!(hidden_volume(Path::new("/System/Volumes/VM")));
+        assert!(!hidden_volume(Path::new("/")));
+        assert!(!hidden_volume(Path::new("/no/such/disk")));
+    }
 
     #[test]
     fn natural_order() {

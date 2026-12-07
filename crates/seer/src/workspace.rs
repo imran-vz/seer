@@ -2173,7 +2173,7 @@ fn locations() -> Vec<Place> {
     for volume in volumes {
         // The boot volume also appears here, as a link back to "/".
         let is_link = volume.file_type().is_ok_and(|t| t.is_symlink());
-        if !is_link && volume.path().is_dir() {
+        if !is_link && volume.path().is_dir() && !seer_core::fs::hidden_volume(&volume.path()) {
             places.push(Place {
                 name: volume.file_name().to_string_lossy().into_owned(),
                 // Any other disk, image or share: a disc, never the
