@@ -12,6 +12,13 @@
 //! only slow each other down: a rewrite started while another runs waits
 //! its turn, listed and stoppable meanwhile ([`Job::queued`]).
 //!
+//! A re-encode is a rewrite that takes hours, so it has more to it. Its
+//! files are kept in a queue on disk (`seer_core::queue`) that outlasts
+//! the app: what a quit, a crash or an unplugged disk interrupts is taken
+//! up again ([`offer_to_carry_on`], [`Jobs::disk_arrived`]). It can be
+//! paused and told to end after the file in hand, and the computer is kept
+//! awake while it runs. One runs at a time.
+//!
 //! Quitting while jobs run asks first ([`request_quit`]); stopping them
 //! leaves a file being rewritten as it was. Every job's start and end is
 //! written to Seer's log (`logging`).
@@ -19,17 +26,21 @@
 use crate::browser::folder_name;
 use crate::devices::Devices;
 use crate::library::Library;
+use crate::platform;
 use crate::theme::motion;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, Global, PromptLevel, SharedString, Task,
 };
 use seer_core::format;
 use seer_core::job::{ItemStatus, Outcome, Progress, Stage};
+use seer_core::queue::{self, Controls, Queue, Workplace};
 use seer_core::remux::{self, Edits};
+use seer_core::transcode::Recipe;
 use seer_core::transfer::{self, Mode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub enum JobsEvent {
@@ -50,6 +61,14 @@ pub enum Kind {
     RemoveStreams {
         streams: usize,
     },
+    /// Both at once, as Clean Up does: one rewrite of each file.
+    CleanUp {
+        names: usize,
+        streams: usize,
+    },
+    /// Videos encoded again to be smaller, each swapped in for its
+    /// original.
+    Reencode,
 }
 
 impl Kind {
@@ -57,6 +76,16 @@ impl Kind {
         match mode {
             Mode::Copy => Kind::Copy,
             Mode::Move => Kind::Move,
+        }
+    }
+
+    /// The rewrite that fixes `names` names and leaves out `streams`
+    /// streams: named for the one thing it does, when it does only one.
+    pub fn rewrite(names: usize, streams: usize) -> Kind {
+        match (names, streams) {
+            (names, 0) => Kind::FixNames { names },
+            (0, streams) => Kind::RemoveStreams { streams },
+            (names, streams) => Kind::CleanUp { names, streams },
         }
     }
 
@@ -74,7 +103,10 @@ impl Kind {
         match self {
             Kind::Copy => "Stop Copy",
             Kind::Move => "Stop Move",
-            Kind::FixNames { .. } | Kind::RemoveStreams { .. } => "Stop Rewrite",
+            Kind::FixNames { .. } | Kind::RemoveStreams { .. } | Kind::CleanUp { .. } => {
+                "Stop Rewrite"
+            }
+            Kind::Reencode => "Stop Encode",
         }
     }
 
@@ -102,6 +134,8 @@ impl Kind {
             Kind::RemoveStreams { streams } => {
                 format!("Removing {}", format::count(streams, "stream"))
             }
+            Kind::CleanUp { .. } => format!("Cleaning up {}", format::count(count, "file")),
+            Kind::Reencode => format!("Re-encoding {}", format::count(count, "video")),
         }
     }
 
@@ -116,7 +150,7 @@ impl Kind {
             Kind::RemoveStreams { .. } if count > 1 => {
                 format!("{action} from {}", format::count(count, "file"))
             }
-            Kind::RemoveStreams { .. } => action,
+            Kind::RemoveStreams { .. } | Kind::CleanUp { .. } | Kind::Reencode => action,
         }
     }
 }
@@ -182,6 +216,15 @@ fn ending(kind: Kind, outcome: &Outcome, count: usize, place: &str) -> (Ending, 
         Kind::RemoveStreams { streams } => {
             format!("Removed {} from {files}", format::count(streams, "stream"))
         }
+        Kind::CleanUp { names, streams } => format!(
+            "Fixed {} and removed {} in {files}",
+            format::count(names, "name"),
+            format::count(streams, "stream")
+        ),
+        Kind::Reencode => match count {
+            1 => format!("Re-encoded {files}"),
+            n => format!("Re-encoded {}", format::count(n, "video")),
+        },
     };
     (Ending::Done, summary)
 }
@@ -208,6 +251,20 @@ pub struct Job {
     /// The work itself, until it is begun.
     work: Option<Work>,
     task: Option<Task<()>>,
+    /// When the work was begun.
+    started: Option<Instant>,
+    /// What only a re-encode has.
+    encode: Option<Encode>,
+}
+
+/// What a re-encode has beyond other jobs.
+struct Encode {
+    /// Pause, and ending after the file in hand.
+    controls: Arc<Controls>,
+    /// Bytes its finished files came out smaller by, set as it ends.
+    saved: Arc<AtomicU64>,
+    /// Keeps the computer awake while it runs.
+    _awake: Option<platform::Awake>,
 }
 
 /// What a job does on its background thread.
@@ -219,7 +276,43 @@ impl Job {
     pub fn arriving(&self) -> String {
         format!("{} here…", self.action)
     }
+
+    /// Whether it can be paused, and told to end after the file in hand:
+    /// a re-encode that has begun.
+    pub fn pausable(&self) -> bool {
+        self.encode.is_some() && !self.queued
+    }
+
+    /// Held where it is until resumed.
+    pub fn paused(&self) -> bool {
+        self.encode
+            .as_ref()
+            .is_some_and(|encode| encode.controls.pause.load(Ordering::Relaxed))
+    }
+
+    /// Told to end once the file in hand is done.
+    pub fn finishing(&self) -> bool {
+        self.encode
+            .as_ref()
+            .is_some_and(|encode| encode.controls.finish_current.load(Ordering::Relaxed))
+    }
+
+    /// About how long is left, from how far it has got in the time it has
+    /// had. `None` until enough is done to go by, and while it is paused.
+    pub fn time_left(&self) -> Option<Duration> {
+        let fraction = f64::from(self.progress.fraction());
+        let elapsed = self.started?.elapsed();
+        if self.paused() || fraction < TIME_LEFT_FROM || elapsed < TIME_LEFT_AFTER {
+            return None;
+        }
+        Some(elapsed.mul_f64((1. - fraction) / fraction))
+    }
 }
+
+/// How much of a job must be done, and for how long it must have run,
+/// before what is left is worth estimating.
+const TIME_LEFT_FROM: f64 = 0.01;
+const TIME_LEFT_AFTER: Duration = Duration::from_secs(20);
 
 /// A rewrite that was started: which job, its progress, and the files it
 /// took on, in the order of its items.
@@ -313,6 +406,16 @@ pub struct Jobs {
     /// Stop and Quit was chosen: jobs are being stopped, and the app quits
     /// once the last has ended.
     quitting: bool,
+    /// The re-encode queue. `None` when it could not be opened.
+    queue: Option<Arc<Queue>>,
+    /// Where re-encodes write their new files.
+    workplace: Workplace,
+    /// A re-encode has been asked for and is being queued.
+    queueing: bool,
+    /// The person wants the queue worked through: they started or carried
+    /// on a re-encode and have not stopped it. What a returning disk
+    /// brings back is then taken up without asking.
+    carrying_on: bool,
 }
 
 struct GlobalJobs(Entity<Jobs>);
@@ -331,6 +434,18 @@ impl Jobs {
             ticking: false,
             asking_to_quit: false,
             quitting: false,
+            queue: crate::state::data_file("queue.sqlite").and_then(|file| {
+                Queue::open(&file)
+                    .inspect_err(|e| log::warn!("re-encode queue: {e:#}"))
+                    .ok()
+                    .map(Arc::new)
+            }),
+            workplace: Workplace {
+                folder: crate::state::data_file("Re-encoding").unwrap_or_default(),
+                reserve: queue::RESERVE,
+            },
+            queueing: false,
+            carrying_on: false,
         });
         cx.set_global(GlobalJobs(jobs));
     }
@@ -468,9 +583,184 @@ impl Jobs {
         cx.notify();
     }
 
+    /// The re-encode that is running or waiting its turn, if one is.
+    pub fn reencoding(&self) -> Option<&Job> {
+        self.running.iter().find(|job| job.kind == Kind::Reencode)
+    }
+
+    /// Whether a re-encode can be started: the queue is there, and none is
+    /// running or being queued.
+    pub fn can_reencode(&self) -> bool {
+        self.queue.is_some() && !self.queueing && self.reencoding().is_none()
+    }
+
+    /// Where re-encodes write their new files, and how much of that disk
+    /// they leave alone.
+    pub fn workplace(&self) -> &Workplace {
+        &self.workplace
+    }
+
+    /// Holds a re-encode where it is, or lets it go on.
+    pub fn set_paused(&mut self, id: usize, paused: bool, cx: &mut Context<Self>) {
+        if let Some(encode) = self.encode_of(id) {
+            encode.controls.pause.store(paused, Ordering::Relaxed);
+            log::info!("job {id}: {}", if paused { "paused" } else { "resumed" });
+            cx.notify();
+        }
+    }
+
+    /// Tells a re-encode to end once the file in hand is done, or takes
+    /// that back.
+    pub fn set_finishing(&mut self, id: usize, finishing: bool, cx: &mut Context<Self>) {
+        if let Some(encode) = self.encode_of(id) {
+            encode
+                .controls
+                .finish_current
+                .store(finishing, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    fn encode_of(&self, id: usize) -> Option<&Encode> {
+        self.running
+            .iter()
+            .find(|job| job.id == id)
+            .and_then(|job| job.encode.as_ref())
+    }
+
+    /// Queues `files` to be re-encoded, each as its recipe says, and
+    /// starts working through the queue in the background. Files another
+    /// job is rewriting are left out. Nothing happens while a re-encode
+    /// is already running ([`Jobs::can_reencode`]).
+    pub fn reencode(&mut self, files: Vec<(PathBuf, Recipe)>, cx: &mut Context<Self>) {
+        let files: Vec<(PathBuf, Recipe)> = files
+            .into_iter()
+            .filter(|(path, _)| self.rewriting(path).is_none())
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        for (path, _) in &files {
+            self.failures.remove(path);
+        }
+        self.carry_on(files, cx);
+    }
+
+    /// Works through what the re-encode queue holds from before: files a
+    /// quit, a crash or an absent disk left unfinished.
+    pub fn carry_on_reencoding(&mut self, cx: &mut Context<Self>) {
+        self.carry_on(Vec::new(), cx);
+    }
+
+    /// A disk was mounted. Files of its that the queue was holding are
+    /// taken up again, when the person has asked for the queue to be
+    /// worked through.
+    pub fn disk_arrived(&mut self, cx: &mut Context<Self>) {
+        if self.carrying_on {
+            self.carry_on(Vec::new(), cx);
+        }
+    }
+
+    /// Adds `files` to the queue and starts a job over everything in it
+    /// that is unfinished and whose disk is here.
+    fn carry_on(&mut self, files: Vec<(PathBuf, Recipe)>, cx: &mut Context<Self>) {
+        let Some(queue) = self.queue.clone() else {
+            return;
+        };
+        if !self.can_reencode() || self.quitting {
+            return;
+        }
+        self.queueing = true;
+        self.carrying_on = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = queue.clone();
+            let entries = cx
+                .background_spawn(async move {
+                    for (path, recipe) in &files {
+                        if let Err(e) = found.add(path, recipe) {
+                            log::warn!("re-encode queue: {}: {e:#}", path.display());
+                        }
+                    }
+                    let mut entries = found.unfinished().unwrap_or_default();
+                    // A file whose disk is away has nothing to be done to
+                    // it; a job of nothing else would only say so.
+                    if entries.iter().all(|entry| entry.location().is_none()) {
+                        entries.clear();
+                    }
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            let path = entry.location().unwrap_or_else(|| entry.path.clone());
+                            (entry.id, path)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.queueing = false;
+                if !entries.is_empty() && !this.quitting {
+                    this.start_reencode(queue, entries, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the job that works through `entries` of the queue: each is
+    /// an entry's id and where its file is.
+    fn start_reencode(
+        &mut self,
+        queue: Arc<Queue>,
+        entries: Vec<(i64, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (ids, paths): (Vec<i64>, Vec<PathBuf>) = entries.into_iter().unzip();
+        let first = folder_name(&paths[0]);
+        let progress = Arc::new(Progress::default());
+        progress.list(&paths);
+        let controls = Arc::new(Controls::default());
+        let saved = Arc::new(AtomicU64::new(0));
+        let workplace = self.workplace.clone();
+        let work = {
+            let (controls, saved) = (controls.clone(), saved.clone());
+            move |progress: &Progress| {
+                let outcome = queue::run(&queue, &workplace, progress, &controls);
+                saved.store(queue.saved(&ids), Ordering::Relaxed);
+                outcome
+            }
+        };
+        let id = self.start(
+            Kind::Reencode,
+            paths.len(),
+            first,
+            None,
+            paths,
+            progress,
+            Box::new(work),
+            cx,
+        );
+        if let Some(job) = self.running.iter_mut().find(|job| job.id == id) {
+            job.encode = Some(Encode {
+                controls,
+                saved,
+                _awake: platform::keep_awake("Re-encoding videos"),
+            });
+        }
+    }
+
     /// Stops a job. A transfer ends within a moment, once the device lets
     /// go; a rewrite puts the file in hand back as it was.
     pub fn cancel(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(job) = self.running.iter().find(|job| job.id == id) else {
+            return;
+        };
+        if job.kind == Kind::Reencode && !self.quitting {
+            // Stopped by hand: a disk coming back does not start it again.
+            self.carrying_on = false;
+        }
         let Some(job) = self.running.iter().find(|job| job.id == id) else {
             return;
         };
@@ -599,6 +889,8 @@ impl Jobs {
             place,
             work: Some(work),
             task: None,
+            started: None,
+            encode: None,
         });
         if !queued {
             self.launch(id, cx);
@@ -617,6 +909,7 @@ impl Jobs {
             return;
         };
         job.queued = false;
+        job.started = Some(Instant::now());
         let progress = job.progress.clone();
         job.task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx.background_spawn(async move { work(&progress) }).await;
@@ -638,7 +931,15 @@ impl Jobs {
             task.detach();
         }
         self.settle(job.kind, &job.files, &outcome, &job.progress, cx);
-        let (ending, summary) = ending(job.kind, &outcome, job.count, &job.place);
+        let (ending, mut summary) = ending(job.kind, &outcome, job.count, &job.place);
+        // What a re-encode is for, whether or not all of it got done.
+        let saved = job
+            .encode
+            .as_ref()
+            .map_or(0, |encode| encode.saved.load(Ordering::Relaxed));
+        if saved > 0 {
+            summary = format!("{summary}, saved {}", format::size(saved));
+        }
         log::info!("job {id}: {summary}");
         for (name, reason) in &outcome.failed {
             log::warn!("job {id}: “{name}”: {reason}");
@@ -690,7 +991,11 @@ impl Jobs {
     pub fn abandon(&mut self) {
         for job in &self.running {
             job.progress.cancel();
-            if !job.kind.rewrites() || job.queued {
+            // A re-encode's files are in its queue, which knows what to
+            // do with each when the app is next opened; removing one here
+            // could take the only copy of a file whose original is
+            // already in the Trash.
+            if !job.kind.rewrites() || job.queued || job.kind == Kind::Reencode {
                 continue;
             }
             let items = job.progress.items(0, job.files.len());
@@ -858,6 +1163,65 @@ pub fn request_quit(cx: &mut App) {
     .detach();
 }
 
+/// At launch: when the re-encode queue holds files from before, asks
+/// whether to carry on with them. A file that was being encoded starts
+/// again; one already encoded is only brought back and swapped in.
+pub fn offer_to_carry_on(cx: &mut App) {
+    let jobs = Jobs::global(cx);
+    let Some(queue) = jobs.read(cx).queue.clone() else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let reader = queue.clone();
+        let waiting = cx
+            .background_spawn(async move { reader.unfinished().map_or(0, |entries| entries.len()) })
+            .await;
+        if waiting == 0 {
+            return;
+        }
+        let message = match waiting {
+            1 => "Carry on re-encoding 1 video?".to_owned(),
+            n => format!("Carry on re-encoding {n} videos?"),
+        };
+        let detail = "Seer was closed before it finished. Nothing is lost: an encode that                       was cut short starts again, and a finished one is only put in place.                       Not Now keeps them for the next re-encode.";
+        let answer = cx.update(|cx| {
+            let window = cx
+                .active_window()
+                .or_else(|| cx.windows().into_iter().next())?;
+            window
+                .update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Info,
+                        &message,
+                        Some(detail),
+                        &["Carry On", "Not Now", "Remove from Queue"],
+                        cx,
+                    )
+                })
+                .ok()
+        });
+        let Some(answer) = answer else {
+            return;
+        };
+        match answer.await {
+            Ok(0) => cx.update(|cx| {
+                jobs.update(cx, |jobs, cx| jobs.carry_on_reencoding(cx));
+            }),
+            Ok(2) => {
+                log::info!("re-encode queue: {waiting} removed at launch");
+                cx.background_spawn(async move {
+                    for entry in queue.unfinished().unwrap_or_default() {
+                        queue.forget(entry.id).ok();
+                    }
+                })
+                .await;
+            }
+            _ => {}
+        }
+    })
+    .detach();
+}
+
 /// Whether the window may close now. It is the app's only window, so
 /// closing it quits: while jobs run, that asks first instead.
 pub fn window_may_close(cx: &mut App) -> bool {
@@ -915,6 +1279,39 @@ mod tests {
                 "Trip.mkv"
             ),
             (Ending::Done, "Removed 2 streams from “Trip.mkv”".to_owned())
+        );
+        let both = Kind::rewrite(6, 9);
+        assert_eq!(
+            both,
+            Kind::CleanUp {
+                names: 6,
+                streams: 9
+            }
+        );
+        assert_eq!(Kind::rewrite(6, 0), fix);
+        assert_eq!(Kind::rewrite(0, 2), Kind::RemoveStreams { streams: 2 });
+        assert_eq!(
+            said(both, outcome(3, &[], false), 3, "A.mkv"),
+            (
+                Ending::Done,
+                "Fixed 6 names and removed 9 streams in 3 files".to_owned()
+            )
+        );
+        assert_eq!(both.label(3, ""), "Cleaning up 3 files");
+        assert_eq!(Kind::Reencode.label(15, ""), "Re-encoding 15 videos");
+        assert_eq!(Kind::Reencode.stop_label(), "Stop Encode");
+        assert!(Kind::Reencode.rewrites());
+        assert_eq!(
+            said(Kind::Reencode, outcome(15, &[], false), 15, "A.mkv"),
+            (Ending::Done, "Re-encoded 15 videos".to_owned())
+        );
+        assert_eq!(
+            said(Kind::Reencode, outcome(1, &[], false), 1, "A.mkv"),
+            (Ending::Done, "Re-encoded “A.mkv”".to_owned())
+        );
+        assert_eq!(
+            said(Kind::Reencode, outcome(1, &[], true), 3, "A.mkv"),
+            (Ending::Stopped, "Stopped after 1 of 3 files".to_owned())
         );
         assert_eq!(
             said(fix, outcome(0, &["Trip.mkv"], false), 1, "Trip.mkv"),

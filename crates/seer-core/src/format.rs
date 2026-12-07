@@ -65,6 +65,27 @@ pub fn duration(seconds: f64) -> String {
     }
 }
 
+/// A length of time that is only an estimate, in words: "under a minute",
+/// "about 40 min", "about 1 hour 20 min", "about 18 hours". Past an hour
+/// the minutes go by fives, and past ten hours they are left out.
+pub fn about(seconds: u64) -> String {
+    let minutes = (seconds + 30) / 60;
+    if minutes == 0 {
+        return "under a minute".to_owned();
+    }
+    if minutes < 60 {
+        return format!("about {minutes} min");
+    }
+    let minutes = (minutes + 2) / 5 * 5;
+    let (hours, rest) = (minutes / 60, minutes % 60);
+    let hours_text = count(hours as usize, "hour");
+    match rest {
+        0 => format!("about {hours_text}"),
+        _ if hours >= 10 => format!("about {hours_text}"),
+        rest => format!("about {hours_text} {rest} min"),
+    }
+}
+
 /// A point on a timeline: seconds with tenths when the span is under a
 /// minute, otherwise a clock time.
 pub fn timestamp(seconds: f64, span: f64) -> String {
@@ -261,6 +282,17 @@ pub fn resolution_class(width: u32, height: u32) -> Option<&'static str> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn estimated_times_are_said_roughly() {
+        assert_eq!(about(20), "under a minute");
+        assert_eq!(about(40), "about 1 min");
+        assert_eq!(about(40 * 60), "about 40 min");
+        assert_eq!(about(3600), "about 1 hour");
+        assert_eq!(about(80 * 60 + 70), "about 1 hour 20 min");
+        assert_eq!(about(18 * 3600 + 1500), "about 18 hours");
+        assert_eq!(about(2 * 3600 - 60), "about 2 hours");
+    }
 
     #[test]
     fn sizes() {

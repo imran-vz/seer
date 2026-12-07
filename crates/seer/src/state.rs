@@ -18,6 +18,10 @@ pub struct Saved {
     pub ascending: bool,
     /// x, y, width, height of the window in points.
     pub window: Option<[f32; 4]>,
+    /// The rules Clean Up was last run with.
+    pub clean_up: seer_core::cleanup::Options,
+    /// The rules Re-encode was last run with.
+    pub reencode: seer_core::reencode::Options,
 }
 
 impl Default for Saved {
@@ -32,6 +36,8 @@ impl Default for Saved {
             sort: "name".into(),
             ascending: true,
             window: None,
+            clean_up: Default::default(),
+            reencode: Default::default(),
         }
     }
 }

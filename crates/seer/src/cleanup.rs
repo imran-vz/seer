@@ -1,13 +1,23 @@
-//! Folder-wide review of stream names: every video under a folder, at any
-//! depth, with the names that carry a web address or don't describe their
-//! stream, and a way to put them right in one go. Shown in a sheet over the
-//! window (`ui::Sheet`).
+//! Clean Up: every video under a folder, at any depth, in one table, with
+//! what could be tidied in each. Shown in a sheet over the window
+//! (`ui::Sheet`).
 //!
-//! Fix starts a job (`jobs`) and the sheet then shows it: each file's
+//! Each row is a film: its name and year, how many streams it has and what
+//! they are by kind, and what Clean Up would change. Unfolding a film lists
+//! its streams, each of which can be renamed or left out. The options
+//! above the table are rules that mark streams in every film at once
+//! (stream names, subtitles in other languages, lower-quality copies); any
+//! single mark can then be changed by hand. Each film with something
+//! marked has a tick of its own: only ticked films are cleaned up, so a few
+//! can be done and the rest left for later.
+//!
+//! Clean Up starts one job (`jobs`) that rewrites each changed file once,
+//! names and streams together, and the table then shows it: each file's
 //! progress and how it ended. Run in Background (or Escape) closes the
 //! sheet and leaves the job running, followed in the status bar's activity
 //! like a copy. A file another job is rewriting is shown as such and left
-//! alone.
+//! alone; a file that has been rewritten is read again, so what the table
+//! says of it is true of the new file.
 
 use crate::browser::folder_name;
 use crate::jobs::{Jobs, Kind as JobKind};
@@ -15,29 +25,36 @@ use crate::library::{Library, Probe, probe_one};
 use crate::platform::{self, Command};
 use crate::theme::{self, Theme, size, text};
 use crate::ui::{self, Tip as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use seer_core::cleanup::{self, Copies, Counts, Names, Options, Plan, Rename, Subtitles};
 use seer_core::format;
-use seer_core::fs::{Entry, Kind};
+use seer_core::fs::{Entry, Kind, natural_cmp};
 use seer_core::job::{Progress, Stage};
-use seer_core::probe::MediaInfo;
-use seer_core::remux;
-use seer_core::titles::{self, Fix, Issue, Target, Unread};
-use std::collections::HashSet;
+use seer_core::probe::{MediaInfo, Stream, StreamKind};
+use seer_core::remux::Edits;
+use seer_core::titles::{self, Target, Unread};
+use std::cmp::Ordering as Order;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum CleanupEvent {
-    /// The person is finished with the review.
+    /// The person is finished with the sheet.
     Done,
+    /// The rules were changed; they are remembered for next time.
+    Options(Options),
 }
 
 /// Whether Clean Up can find anything under a folder holding `items`: a
-/// video, or a visible folder that may hold one, since the review looks at
-/// every depth. The one rule behind the toolbar button, the command, the
-/// folder's context menu and the Main Menu; re-evaluate it on every
-/// listing. Reads nothing from disk.
+/// video, or a visible folder that may hold one, since it looks at every
+/// depth. The one rule behind the toolbar button, the command, the folder's
+/// context menu and the Main Menu; re-evaluate it on every listing. Reads
+/// nothing from disk.
 pub fn worth_reviewing<'a>(items: impl IntoIterator<Item = &'a Entry>) -> bool {
     items
         .into_iter()
@@ -46,76 +63,328 @@ pub fn worth_reviewing<'a>(items: impl IntoIterator<Item = &'a Entry>) -> bool {
 
 #[derive(PartialEq)]
 enum FileState {
+    /// As it was read; its marks can be changed and it can be cleaned up.
     Waiting,
-    /// In this review's job, behind the file in hand.
+    /// In this sheet's job, behind the file in hand.
     Queued,
     /// In hand, this far through, in whole percent.
     Rewriting(u8),
-    /// Rewritten with `fix`; only the issues in the set were written.
-    Fixed(Fix, HashSet<usize>),
+    /// Rewritten, by this sheet's job or another; being read again.
+    Reading,
     Failed(SharedString),
-    /// The scan could not read the file, so its names were not checked.
+    /// The scan could not read the file, so nothing is known of its streams.
     Unreadable,
-    /// Another job took the file on while this review was open, so what
-    /// the review says of it may no longer hold. Left alone.
+    /// Another job has the file in hand. Left alone until it is done.
     Elsewhere,
 }
 
-struct Flagged {
+/// One video under the folder.
+struct Video {
     path: PathBuf,
-    /// The file's name.
-    name: String,
-    /// The folder it is in, below the folder being reviewed; `None` when it
-    /// is in that folder itself.
-    folder: Option<String>,
-    issues: Vec<Issue>,
-    /// Which stream each issue is about, told apart from its siblings:
-    /// "Audio 2 · AAC · Tamil". One per issue.
-    streams: Vec<SharedString>,
+    /// Where it is below the folder being cleaned up: "2014/Anjaan (2014)/
+    /// Anjaan (2014).mkv".
+    place: SharedString,
+    /// The film's name, as its file name gives it.
+    title: SharedString,
+    year: Option<u16>,
+    /// `None` when the file could not be read.
+    info: Option<Arc<MediaInfo>>,
+    counts: Counts,
+    /// Its video, audio and subtitle streams in a few words each.
+    summary: [SharedString; 3],
+    /// What the options in force propose for it.
+    plan: Plan,
     state: FileState,
+    /// Rewritten by this sheet.
+    cleaned: bool,
+    /// Its streams are listed under it.
+    expanded: bool,
+    /// Ticked: Clean Up takes it on when something in it is marked.
+    chosen: bool,
 }
 
-impl Flagged {
-    fn fixed(&self) -> bool {
-        matches!(self.state, FileState::Fixed(..))
+impl Video {
+    fn new(path: PathBuf, root: &Path, probe: Probe, options: &Options) -> Video {
+        let film = cleanup::film(&path);
+        let place = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let mut video = Video {
+            path,
+            place: place.into(),
+            title: film.title.into(),
+            year: film.year,
+            info: None,
+            counts: Counts::default(),
+            summary: Default::default(),
+            plan: Plan::default(),
+            state: FileState::Unreadable,
+            cleaned: false,
+            expanded: false,
+            chosen: true,
+        };
+        video.read(probe, options);
+        video
     }
 
-    /// Whether its ticks can still be changed and it can be fixed.
+    /// Takes in what a probe found: now, or again after a rewrite.
+    fn read(&mut self, probe: Probe, options: &Options) {
+        match probe {
+            Probe::Ready(info) => {
+                self.counts = Counts::of(&info);
+                self.summary = [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle]
+                    .map(|kind| cleanup::describe(&info, kind).join(" · ").into());
+                self.plan = cleanup::plan(&info, options);
+                self.info = Some(info);
+                self.state = FileState::Waiting;
+            }
+            _ => {
+                self.info = None;
+                self.counts = Counts::default();
+                self.summary = Default::default();
+                self.plan = Plan::default();
+                self.state = FileState::Unreadable;
+                self.expanded = false;
+            }
+        }
+    }
+
+    /// Whether its marks can still be changed and it can be cleaned up.
     fn open(&self) -> bool {
         matches!(self.state, FileState::Waiting | FileState::Failed(_))
     }
 }
 
-/// The rewrite this review started: its job, and for each of the job's
-/// items, the file it is and the issues it writes.
+/// What Clean Up would do to one file, as marked.
+struct Changes {
+    edits: Edits,
+    names: usize,
+    streams: usize,
+    /// At least one stream stays. A file cannot lose them all.
+    keeps: bool,
+}
+
+impl Changes {
+    fn any(&self) -> bool {
+        self.names + self.streams > 0
+    }
+}
+
+/// What Clean Up would do across the folder.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Totals {
+    files: usize,
+    names: usize,
+    streams: usize,
+    /// Files marked to lose every stream; they are left out.
+    emptied: usize,
+    /// Files with something marked that are not ticked; left as they are.
+    unticked: usize,
+}
+
+/// The job this sheet started, and the file each of its items is.
 struct Run {
     id: usize,
     progress: Arc<Progress>,
-    fix: Fix,
-    items: Vec<(usize, HashSet<usize>)>,
+    items: Vec<usize>,
+    /// Items whose end has been taken in.
+    settled: HashSet<usize>,
     /// Still running, as of the last word from `Jobs`.
     running: bool,
 }
 
+/// How many streams a film has before its unfolded list starts with the
+/// marks that take in all of them.
+const MARKS_FROM: usize = 3;
+
 #[derive(Clone, Copy)]
 enum Row {
     File(usize),
-    Issue(usize, usize),
+    /// The marks that take in a whole film: every stream, every subtitle,
+    /// none. Above the streams of a film with enough of them to want it.
+    Marks(usize),
+    /// The file's own title, when it is flagged.
+    Title(usize),
+    /// A stream, by its place in the file's list.
+    Stream(usize, usize),
     /// A folder or item the scan could not look into.
     Unread(usize),
 }
 
+/// What the table can be sorted by: each of its columns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sort {
+    Name,
+    Year,
+    Streams,
+    Video,
+    Audio,
+    Subtitles,
+    Changes,
+}
+
+impl Sort {
+    /// The order a first click gives: names and years from the start,
+    /// counts from the most.
+    fn ascending_first(self) -> bool {
+        matches!(self, Sort::Name | Sort::Year)
+    }
+}
+
+/// What a film is sorted by.
+struct SortFacts<'a> {
+    title: &'a str,
+    place: &'a str,
+    year: Option<u16>,
+    /// `None` for a file that could not be read.
+    counts: Option<Counts>,
+    changes: usize,
+}
+
+/// The order of two films under `sort`. Unreadable files come last and
+/// films with no year after those with one, whichever way the sort runs;
+/// ties go by name, then by where the file is.
+fn compare(a: &SortFacts, b: &SortFacts, sort: Sort, ascending: bool) -> Order {
+    let by_name = || natural_cmp(a.title, b.title).then_with(|| natural_cmp(a.place, b.place));
+    let directed = |order: Order| if ascending { order } else { order.reverse() };
+    let (Some(ca), Some(cb)) = (a.counts, b.counts) else {
+        return b
+            .counts
+            .is_some()
+            .cmp(&a.counts.is_some())
+            .then_with(by_name);
+    };
+    let key = match sort {
+        Sort::Name => return directed(by_name()),
+        Sort::Year => match (a.year, b.year) {
+            (Some(ya), Some(yb)) => directed(ya.cmp(&yb)),
+            (ya, yb) => yb.is_some().cmp(&ya.is_some()),
+        },
+        Sort::Streams => directed(ca.total().cmp(&cb.total())),
+        Sort::Video => directed(ca.video.cmp(&cb.video)),
+        Sort::Audio => directed(ca.audio.cmp(&cb.audio)),
+        Sort::Subtitles => directed(ca.subtitle.cmp(&cb.subtitle)),
+        Sort::Changes => directed(a.changes.cmp(&b.changes)),
+    };
+    key.then_with(by_name)
+}
+
+/// Which films the table lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Show {
+    All,
+    /// Only those Clean Up would change, is changing or has changed.
+    Changes,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Name,
+    Year,
+    Streams,
+    Video,
+    Audio,
+    Subtitles,
+    Changes,
+}
+
+const COLUMNS: [Column; 7] = [
+    Column::Name,
+    Column::Year,
+    Column::Streams,
+    Column::Video,
+    Column::Audio,
+    Column::Subtitles,
+    Column::Changes,
+];
+
+impl Column {
+    fn title(self) -> &'static str {
+        match self {
+            Column::Name => "Name",
+            Column::Year => "Year",
+            Column::Streams => "Streams",
+            Column::Video => "Video",
+            Column::Audio => "Audio",
+            Column::Subtitles => "Subtitles",
+            Column::Changes => "Changes",
+        }
+    }
+
+    fn sort(self) -> Sort {
+        match self {
+            Column::Name => Sort::Name,
+            Column::Year => Sort::Year,
+            Column::Streams => Sort::Streams,
+            Column::Video => Sort::Video,
+            Column::Audio => Sort::Audio,
+            Column::Subtitles => Sort::Subtitles,
+            Column::Changes => Sort::Changes,
+        }
+    }
+
+    /// Right-aligned, as a column of numbers is.
+    fn numeric(self) -> bool {
+        matches!(self, Column::Year | Column::Streams)
+    }
+
+    /// The gap before it: wider before a left-aligned column that follows
+    /// a numeric one.
+    fn gap(self) -> Pixels {
+        match self {
+            Column::Name => px(0.),
+            Column::Video => size::COLUMN_GAP_WIDE,
+            _ => size::COLUMN_GAP,
+        }
+    }
+}
+
+/// The width of each column in a table `room` wide: Year, Streams and
+/// Changes as their tokens say, and what is left shared out to Name (four
+/// parts), Video (two), Audio and Subtitles (three each), Name never under
+/// its floor.
+fn column_widths(room: Pixels) -> [Pixels; 7] {
+    let gaps = COLUMNS
+        .iter()
+        .fold(px(0.), |sum, column| sum + column.gap());
+    let fixed = size::CLEANUP_YEAR + size::CLEANUP_STREAMS + size::CLEANUP_CHANGES;
+    let part = ((room - gaps - fixed) / 12.).max(size::CLEANUP_NAME_MIN / 4.);
+    COLUMNS.map(|column| match column {
+        Column::Name => (part * 4.).floor(),
+        Column::Year => size::CLEANUP_YEAR,
+        Column::Streams => size::CLEANUP_STREAMS,
+        Column::Video => (part * 2.).floor(),
+        Column::Audio | Column::Subtitles => (part * 3.).floor(),
+        Column::Changes => size::CLEANUP_CHANGES,
+    })
+}
+
 pub struct Cleanup {
     root: PathBuf,
-    /// Files with names to fix, then files that could not be read.
-    files: Vec<Flagged>,
+    /// The rules that mark streams in every file.
+    options: Options,
+    /// Every video found, in the order found. Indexes never change: marks
+    /// and a running job refer to them.
+    files: Vec<Video>,
     /// Folders (and items) the scan could not look into, so the videos in
-    /// them were never checked. Listed after the files.
+    /// them were never read. Listed after the files.
     unread: Vec<Unread>,
+    /// The files the table lists, in its order.
+    order: Vec<usize>,
     rows: Vec<Row>,
-    /// Issues the person has unticked, as (file, issue).
-    skipped: HashSet<(usize, usize)>,
-    fix: Fix,
+    /// Names the person has marked or unmarked by hand, as (file, name).
+    renames: HashMap<(usize, Target), bool>,
+    /// Streams the person has marked or unmarked by hand, as (file, stream
+    /// index).
+    removes: HashMap<(usize, usize), bool>,
+    /// The film whose tick was last clicked, and the stream whose Remove
+    /// mark was, as (file, stream index): where a Shift-click's run starts.
+    tick_anchor: Option<usize>,
+    mark_anchor: Option<(usize, usize)>,
+    sort: (Sort, bool),
+    show: Show,
     /// Videos looked at so far, read or not.
     checked: usize,
     total: Option<usize>,
@@ -123,12 +392,13 @@ pub struct Cleanup {
     /// the folder's own list shows.
     deep: bool,
     scanning: bool,
-    /// The latest fix, once one has been started.
+    /// The latest clean-up, once one has been started.
     run: Option<Run>,
     /// Ends the scan.
     cancel: Arc<AtomicBool>,
     scan: Option<Task<()>>,
-    /// Keys go to the sheet while it is open: Escape closes, Return confirms.
+    scroll: UniformListScrollHandle,
+    /// Keys go to the sheet while it is open.
     focus: FocusHandle,
 }
 
@@ -141,14 +411,20 @@ impl Focusable for Cleanup {
 }
 
 impl Cleanup {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: PathBuf, options: Options, cx: &mut Context<Self>) -> Self {
         let mut this = Cleanup {
             root,
+            options,
             files: Vec::new(),
             unread: Vec::new(),
+            order: Vec::new(),
             rows: Vec::new(),
-            skipped: HashSet::new(),
-            fix: Fix::Standard,
+            renames: HashMap::new(),
+            removes: HashMap::new(),
+            tick_anchor: None,
+            mark_anchor: None,
+            sort: (Sort::Name, true),
+            show: Show::All,
             checked: 0,
             total: None,
             deep: false,
@@ -156,6 +432,7 @@ impl Cleanup {
             run: None,
             cancel: Arc::new(AtomicBool::new(false)),
             scan: None,
+            scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
         };
         // Jobs report several times a second while any runs; the sheet is
@@ -170,56 +447,284 @@ impl Cleanup {
         this
     }
 
-    /// Whether this review's fix is running.
+    /// Whether this sheet's clean-up is running.
     fn applying(&self) -> bool {
         self.run.as_ref().is_some_and(|run| run.running)
     }
 
-    /// Brings each file's state up to date with the jobs: this review's
-    /// own, and any other that has taken one of its files on. Says whether
-    /// anything changed.
-    fn sync(&mut self, cx: &App) -> bool {
-        let jobs = Jobs::global(cx);
-        let jobs = jobs.read(cx);
+    /// Whether stream `index` of file `f` is marked to be left out: by
+    /// hand, or else by the rules.
+    fn removing(&self, f: usize, index: usize) -> bool {
+        self.removes
+            .get(&(f, index))
+            .copied()
+            .unwrap_or_else(|| self.files[f].plan.removal(index).is_some())
+    }
+
+    /// Whether `rename` of file `f` is marked to be written: by hand, or
+    /// else because the name is flagged. Never on a stream that is going.
+    fn renaming(&self, f: usize, rename: &Rename) -> bool {
+        let marked = self
+            .renames
+            .get(&(f, rename.target))
+            .copied()
+            .unwrap_or(rename.flagged.is_some());
+        let going = matches!(rename.target, Target::Stream(index) if self.removing(f, index));
+        marked && !going
+    }
+
+    /// What Clean Up would do to file `f` as it is marked. Nothing for a
+    /// file that could not be read.
+    fn changes(&self, f: usize) -> Changes {
+        let file = &self.files[f];
+        let Some(info) = &file.info else {
+            return Changes {
+                edits: Edits::default(),
+                names: 0,
+                streams: 0,
+                keeps: true,
+            };
+        };
+        let remove: Vec<usize> = info
+            .streams
+            .iter()
+            .map(|stream| stream.index)
+            .filter(|index| self.removing(f, *index))
+            .collect();
+        let streams = remove.len();
+        let renames = file
+            .plan
+            .renames
+            .iter()
+            .filter(|rename| self.renaming(f, rename));
+        let edits = cleanup::edits(renames, remove);
+        Changes {
+            names: cleanup::names_written(&edits),
+            streams,
+            keeps: streams < info.streams.len(),
+            edits,
+        }
+    }
+
+    /// Whether file `f` can be ticked: it can be changed and what is marked
+    /// in it can be done.
+    fn choosable(&self, f: usize) -> bool {
+        let changes = self.changes(f);
+        self.files[f].open() && changes.any() && changes.keeps
+    }
+
+    /// Whether every listed film that can be ticked is.
+    fn all_chosen(&self) -> bool {
+        let mut choosable = self.order.iter().filter(|f| self.choosable(**f)).peekable();
+        choosable.peek().is_some() && choosable.all(|f| self.files[*f].chosen)
+    }
+
+    /// Ticks every listed film, or unticks them all when they already are.
+    fn choose_all(&mut self, cx: &mut Context<Self>) {
+        if self.applying() {
+            return;
+        }
+        let chosen = !self.all_chosen();
+        for &f in &self.order {
+            self.files[f].chosen = chosen;
+        }
+        cx.notify();
+    }
+
+    /// Ticks or unticks film `f`. With Shift held (`run`), every film
+    /// listed from the one last clicked to this one is set the same way.
+    fn choose(&mut self, f: usize, on: bool, run: bool, cx: &mut Context<Self>) {
+        let place = |file: usize| self.order.iter().position(|listed| *listed == file);
+        let ends = self
+            .tick_anchor
+            .filter(|_| run)
+            .and_then(place)
+            .zip(place(f));
+        match ends {
+            Some((a, b)) => {
+                for at in a.min(b)..=a.max(b) {
+                    self.files[self.order[at]].chosen = on;
+                }
+            }
+            None => self.files[f].chosen = on,
+        }
+        self.tick_anchor = Some(f);
+        cx.notify();
+    }
+
+    /// Marks or unmarks stream `index` of file `f` to be removed. With
+    /// Shift held (`run`), every stream of the film from the one last
+    /// clicked to this one is set the same way.
+    fn mark_stream(&mut self, f: usize, index: usize, on: bool, run: bool, cx: &mut Context<Self>) {
+        let streams: Vec<usize> = self.files[f]
+            .info
+            .iter()
+            .flat_map(|info| info.streams.iter().map(|stream| stream.index))
+            .collect();
+        let place = |index: usize| streams.iter().position(|stream| *stream == index);
+        let ends = self
+            .mark_anchor
+            .filter(|(file, _)| run && *file == f)
+            .and_then(|(_, from)| place(from))
+            .zip(place(index));
+        match ends {
+            Some((a, b)) => {
+                for stream in &streams[a.min(b)..=a.max(b)] {
+                    self.removes.insert((f, *stream), on);
+                }
+            }
+            None => drop(self.removes.insert((f, index), on)),
+        }
+        self.mark_anchor = Some((f, index));
+        self.marked(f, cx);
+    }
+
+    /// A name or a stream of file `f` was marked or unmarked by hand. A
+    /// film someone has marked by hand is one they mean to clean up: it is
+    /// ticked.
+    fn marked(&mut self, f: usize, cx: &mut Context<Self>) {
+        self.files[f].chosen = true;
+        cx.notify();
+    }
+
+    /// Marks every stream of file `f` that `which` picks to be removed, or
+    /// with `remove` false unmarks them, whatever the rules say of them.
+    fn mark_streams(
+        &mut self,
+        f: usize,
+        which: impl Fn(&Stream) -> bool,
+        remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.files[f].info.clone() else {
+            return;
+        };
+        for stream in info.streams.iter().filter(|stream| which(stream)) {
+            self.removes.insert((f, stream.index), remove);
+        }
+        self.marked(f, cx);
+    }
+
+    /// What Clean Up would do now: the ticked files that can be changed
+    /// and have something marked.
+    fn totals(&self) -> Totals {
+        let mut totals = Totals::default();
+        for f in (0..self.files.len()).filter(|f| self.files[*f].open()) {
+            let changes = self.changes(f);
+            match (changes.any(), changes.keeps) {
+                (false, _) => {}
+                (true, false) => totals.emptied += 1,
+                (true, true) if !self.files[f].chosen => totals.unticked += 1,
+                (true, true) => {
+                    totals.files += 1;
+                    totals.names += changes.names;
+                    totals.streams += changes.streams;
+                }
+            }
+        }
+        totals
+    }
+
+    /// Brings each file's state up to date with the jobs: this sheet's
+    /// own, and any other that has taken one of its files on. A file that
+    /// has been rewritten is read again. Says whether anything changed.
+    fn sync(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        if let Some(run) = &mut self.run {
-            let running = jobs.is_running(run.id);
-            changed |= run.running != running;
-            run.running = running;
-            let items = run.progress.items(0, run.items.len());
-            for ((f, written), item) in run.items.iter().zip(items) {
-                let state = match item.stage {
-                    Stage::Active if run.running => FileState::Rewriting(match item.bytes_total {
-                        0 => 0,
-                        total => (item.bytes_done.min(total) * 100 / total) as u8,
-                    }),
-                    Stage::Waiting if run.running => FileState::Queued,
-                    // Stopped before it was done: as it was, and can be
-                    // fixed again.
-                    Stage::Waiting | Stage::Active | Stage::Skipped => FileState::Waiting,
-                    Stage::Done => FileState::Fixed(run.fix, written.clone()),
-                    Stage::Failed(reason) => FileState::Failed(reason.into()),
-                };
-                let file = &mut self.files[*f];
-                if file.state != state {
-                    file.state = state;
+        let mut rewritten = Vec::new();
+        {
+            let jobs = Jobs::global(cx);
+            let jobs = jobs.read(cx);
+            if let Some(run) = &mut self.run {
+                let running = jobs.is_running(run.id);
+                changed |= run.running != running;
+                run.running = running;
+                let items = run.progress.items(0, run.items.len());
+                for (at, (f, item)) in run.items.iter().zip(items).enumerate() {
+                    if run.settled.contains(&at) {
+                        continue;
+                    }
+                    let file = &mut self.files[*f];
+                    let (state, settled) = match item.stage {
+                        Stage::Active if running => (
+                            FileState::Rewriting(match item.bytes_total {
+                                0 => 0,
+                                total => (item.bytes_done.min(total) * 100 / total) as u8,
+                            }),
+                            false,
+                        ),
+                        Stage::Waiting if running => (FileState::Queued, false),
+                        // Stopped before it was done: as it was, and can be
+                        // cleaned up again.
+                        Stage::Waiting | Stage::Active | Stage::Skipped => {
+                            (FileState::Waiting, true)
+                        }
+                        Stage::Done => {
+                            file.cleaned = true;
+                            rewritten.push(*f);
+                            (FileState::Reading, true)
+                        }
+                        Stage::Failed(reason) => (FileState::Failed(reason.into()), true),
+                    };
+                    if settled {
+                        run.settled.insert(at);
+                    }
+                    if file.state != state {
+                        file.state = state;
+                        changed = true;
+                    }
+                }
+            }
+            let ours: HashSet<usize> = self
+                .run
+                .iter()
+                .filter(|run| run.running)
+                .flat_map(|run| run.items.iter().copied())
+                .collect();
+            let taken: HashSet<&Path> = jobs
+                .running()
+                .iter()
+                .flat_map(|job| job.files.iter().map(PathBuf::as_path))
+                .collect();
+            for (f, file) in self.files.iter_mut().enumerate() {
+                let elsewhere = !ours.contains(&f) && taken.contains(file.path.as_path());
+                if elsewhere && file.open() {
+                    file.state = FileState::Elsewhere;
+                    changed = true;
+                } else if !elsewhere && file.state == FileState::Elsewhere {
+                    // That job has let go of it: what was read may no
+                    // longer hold.
+                    file.state = FileState::Reading;
+                    rewritten.push(f);
                     changed = true;
                 }
             }
         }
-        let ours: HashSet<usize> = self
-            .run
-            .iter()
-            .filter(|run| run.running)
-            .flat_map(|run| run.items.iter().map(|(f, _)| *f))
-            .collect();
-        for (f, file) in self.files.iter_mut().enumerate() {
-            if !ours.contains(&f) && file.open() && jobs.rewriting(&file.path).is_some() {
-                file.state = FileState::Elsewhere;
-                changed = true;
-            }
+        for f in rewritten {
+            self.read_again(f, cx);
         }
         changed
+    }
+
+    /// Reads file `f` afresh after a rewrite: its streams are not the ones
+    /// the table knew, so its marks go and the rules mark it anew.
+    fn read_again(&mut self, f: usize, cx: &mut Context<Self>) {
+        let path = self.files[f].path.clone();
+        let cache = Library::global(cx).read(cx).cache();
+        cx.spawn(async move |this, cx| {
+            let probe = cx
+                .background_spawn(async move { probe_one(&path, cache.as_deref()) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.renames.retain(|(file, _), _| *file != f);
+                this.removes.retain(|(file, _), _| *file != f);
+                let options = this.options;
+                this.files[f].read(probe, &options);
+                this.rebuild_rows();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
@@ -249,45 +754,26 @@ impl Cleanup {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let (batch, cache, root) = (batch.to_vec(), cache.clone(), root.clone());
-                let count = batch.len();
-                let found = cx
+                let (batch, cache) = (batch.to_vec(), cache.clone());
+                let read = cx
                     .background_spawn(async move {
                         batch
                             .into_iter()
-                            .filter_map(|path| {
-                                let (name, folder) = place(&path, &root);
-                                let Probe::Ready(info) = probe_one(&path, cache.as_deref()) else {
-                                    // Counted and named, never passed off as tidy.
-                                    return Some(Flagged {
-                                        path,
-                                        name,
-                                        folder,
-                                        issues: Vec::new(),
-                                        streams: Vec::new(),
-                                        state: FileState::Unreadable,
-                                    });
-                                };
-                                let issues = titles::review(&info);
-                                let streams = issues
-                                    .iter()
-                                    .map(|issue| stream_identity(issue, &info).into())
-                                    .collect();
-                                (!issues.is_empty()).then_some(Flagged {
-                                    path,
-                                    name,
-                                    folder,
-                                    issues,
-                                    streams,
-                                    state: FileState::Waiting,
-                                })
+                            .map(|path| {
+                                let probe = probe_one(&path, cache.as_deref());
+                                (path, probe)
                             })
                             .collect::<Vec<_>>()
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    this.checked += count;
-                    this.add(found);
+                    this.checked += read.len();
+                    let options = this.options;
+                    for (path, probe) in read {
+                        let video = Video::new(path, &this.root, probe, &options);
+                        this.files.push(video);
+                    }
+                    this.resort();
                     this.sync(cx);
                     cx.notify();
                 });
@@ -303,118 +789,203 @@ impl Cleanup {
         }));
     }
 
-    /// Takes in a batch of scan results. Files with names to fix go before
-    /// the unreadable ones; indexes of files already listed never change,
-    /// because ticks and a running fix refer to them.
-    fn add(&mut self, found: Vec<Flagged>) {
-        for file in found {
-            match file.state {
-                FileState::Unreadable => self.files.push(file),
-                _ => {
-                    let at = self
-                        .files
-                        .iter()
-                        .position(|f| matches!(f.state, FileState::Unreadable))
-                        .unwrap_or(self.files.len());
-                    self.files.insert(at, file);
-                }
+    /// Whether the table lists file `f` under the filter in force.
+    fn listed(&self, f: usize) -> bool {
+        let file = &self.files[f];
+        match self.show {
+            Show::All => true,
+            Show::Changes => {
+                file.cleaned
+                    || !matches!(file.state, FileState::Waiting | FileState::Unreadable)
+                    || self.changes(f).any()
             }
         }
+    }
+
+    /// Works out which files the table lists and in what order, then its
+    /// rows. Called when files arrive and when the sort, the filter or the
+    /// rules change; never for a single mark, so a row does not move or
+    /// vanish under the pointer.
+    fn resort(&mut self) {
+        let (sort, ascending) = self.sort;
+        let mut order: Vec<usize> = (0..self.files.len()).filter(|f| self.listed(*f)).collect();
+        let facts: HashMap<usize, SortFacts> = order
+            .iter()
+            .map(|&f| {
+                let file = &self.files[f];
+                let changes = match sort {
+                    Sort::Changes => {
+                        let changes = self.changes(f);
+                        changes.names + changes.streams
+                    }
+                    _ => 0,
+                };
+                let facts = SortFacts {
+                    title: &file.title,
+                    place: &file.place,
+                    year: file.year,
+                    counts: file.info.as_ref().map(|_| file.counts),
+                    changes,
+                };
+                (f, facts)
+            })
+            .collect();
+        order.sort_by(|a, b| compare(&facts[a], &facts[b], sort, ascending));
+        drop(facts);
+        self.order = order;
         self.rebuild_rows();
     }
 
-    /// Every file and its names, then the places the scan could not read.
+    /// Every listed file, the streams of those unfolded under them, then
+    /// the places the scan could not read.
     fn rebuild_rows(&mut self) {
-        self.rows = self
-            .files
-            .iter()
-            .enumerate()
-            .flat_map(|(f, file)| {
-                std::iter::once(Row::File(f))
-                    .chain((0..file.issues.len()).map(move |i| Row::Issue(f, i)))
-            })
-            .chain((0..self.unread.len()).map(Row::Unread))
-            .collect();
+        let mut rows = Vec::new();
+        for &f in &self.order {
+            rows.push(Row::File(f));
+            let file = &self.files[f];
+            let Some(info) = file.info.as_ref().filter(|_| file.expanded) else {
+                continue;
+            };
+            if info.streams.len() >= MARKS_FROM {
+                rows.push(Row::Marks(f));
+            }
+            if file.plan.rename(Target::Container).is_some() {
+                rows.push(Row::Title(f));
+            }
+            rows.extend((0..info.streams.len()).map(|s| Row::Stream(f, s)));
+        }
+        if self.show == Show::All {
+            rows.extend((0..self.unread.len()).map(Row::Unread));
+        }
+        self.rows = rows;
     }
 
-    /// Issues still ticked in files that have not been fixed yet, and that
-    /// no job has in hand.
-    fn chosen(&self) -> Vec<(usize, Vec<usize>)> {
-        self.files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| file.open())
-            .filter_map(|(f, file)| {
-                let issues: Vec<usize> = (0..file.issues.len())
-                    .filter(|i| !self.skipped.contains(&(f, *i)))
-                    .collect();
-                (!issues.is_empty()).then_some((f, issues))
-            })
-            .collect()
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.sort = match self.sort {
+            (current, ascending) if current == sort => (sort, !ascending),
+            _ => (sort, sort.ascending_first()),
+        };
+        self.resort();
+        cx.notify();
     }
 
-    fn any_fixed(&self) -> bool {
-        self.files.iter().any(Flagged::fixed)
+    fn set_show(&mut self, show: Show, cx: &mut Context<Self>) {
+        self.show = show;
+        self.resort();
+        cx.notify();
+    }
+
+    /// Changes the rules: every file that can still be changed is marked
+    /// anew by them. Marks made by hand stay. Not while a clean-up runs.
+    fn set_options(&mut self, options: Options, cx: &mut Context<Self>) {
+        if self.applying() || options == self.options {
+            return;
+        }
+        self.options = options;
+        for file in &mut self.files {
+            if let Some(info) = &file.info {
+                file.plan = cleanup::plan(info, &options);
+            }
+        }
+        self.resort();
+        cx.emit(CleanupEvent::Options(options));
+        cx.notify();
+    }
+
+    /// Unfolds or folds a film's streams.
+    fn toggle(&mut self, f: usize, cx: &mut Context<Self>) {
+        let file = &mut self.files[f];
+        if file.info.is_none() {
+            return;
+        }
+        file.expanded = !file.expanded;
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// Whether every film that can be unfolded is.
+    fn all_expanded(&self) -> bool {
+        let mut readable = self
+            .order
+            .iter()
+            .map(|f| &self.files[*f])
+            .filter(|file| file.info.is_some())
+            .peekable();
+        readable.peek().is_some() && readable.all(|file| file.expanded)
+    }
+
+    /// Unfolds every film listed, or folds them all when they already are.
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        let expand = !self.all_expanded();
+        for &f in &self.order {
+            let file = &mut self.files[f];
+            file.expanded = expand && file.info.is_some();
+        }
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// How many videos were found but could not be read.
     fn unreadable(&self) -> usize {
-        self.files
-            .iter()
-            .filter(|file| matches!(file.state, FileState::Unreadable))
-            .count()
+        self.files.iter().filter(|file| file.info.is_none()).count()
     }
 
-    /// Starts a job that rewrites each chosen file in turn. The sheet shows
-    /// it while it is open; closing the sheet leaves it running. Files found
-    /// while this runs wait for the next round.
+    /// Starts a job that rewrites each marked file once, names and streams
+    /// together. The sheet shows it while it is open; closing the sheet
+    /// leaves it running.
     fn apply(&mut self, cx: &mut Context<Self>) {
-        let chosen = self.chosen();
-        // The review is approved whole: not while rows can still arrive.
-        if chosen.is_empty() || self.applying() || self.scanning {
+        // The table is approved whole: not while rows can still arrive.
+        if self.applying() || self.scanning {
             return;
         }
-        let fix = self.fix;
-        let names = chosen.iter().map(|(_, issues)| issues.len()).sum();
-        let files: Vec<(PathBuf, remux::Edits)> = chosen
-            .iter()
-            .map(|(f, issues)| {
-                let file = &self.files[*f];
-                let edits = titles::edits(issues.iter().map(|i| &file.issues[*i]), fix);
-                (file.path.clone(), edits)
-            })
-            .collect();
+        // In the table's order, then any file the filter hides.
+        let listed: HashSet<usize> = self.order.iter().copied().collect();
+        let rest = (0..self.files.len()).filter(|f| !listed.contains(f));
+        let mut index: HashMap<PathBuf, usize> = HashMap::new();
+        let (mut names, mut streams) = (0, 0);
+        let mut files: Vec<(PathBuf, Edits)> = Vec::new();
+        for f in self.order.iter().copied().chain(rest) {
+            if !self.files[f].open() || !self.files[f].chosen {
+                continue;
+            }
+            let changes = self.changes(f);
+            if !changes.any() || !changes.keeps {
+                continue;
+            }
+            names += changes.names;
+            streams += changes.streams;
+            index.insert(self.files[f].path.clone(), f);
+            files.push((self.files[f].path.clone(), changes.edits));
+        }
+        if files.is_empty() {
+            return;
+        }
+        let kind = JobKind::rewrite(names, streams);
         let jobs = Jobs::global(cx);
-        let started = jobs.update(cx, |jobs, cx| {
-            jobs.rewrite(JobKind::FixNames { names }, files, cx)
-        });
+        let started = jobs.update(cx, |jobs, cx| jobs.rewrite(kind, files, cx));
         let Some(started) = started else {
             // Every file was taken by another job meanwhile.
             self.sync(cx);
             cx.notify();
             return;
         };
-        // The job's items, in its order, as files and issues of this review.
-        let items = started
-            .files
-            .iter()
-            .filter_map(|path| {
-                let (f, issues) = chosen.iter().find(|(f, _)| &self.files[*f].path == path)?;
-                Some((*f, issues.iter().copied().collect()))
-            })
-            .collect();
         self.run = Some(Run {
             id: started.id,
             progress: started.progress,
-            fix,
-            items,
+            // The job's items, in its order, as files of this table.
+            items: started
+                .files
+                .iter()
+                .filter_map(|path| index.get(path).copied())
+                .collect(),
+            settled: HashSet::new(),
             running: true,
         });
         self.sync(cx);
         cx.notify();
     }
 
-    /// Stops this review's fix; the file in hand is left as it was.
+    /// Stops this sheet's clean-up; the file in hand is left as it was.
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(run) = self.run.as_ref().filter(|run| run.running) {
             let id = run.id;
@@ -422,35 +993,63 @@ impl Cleanup {
         }
     }
 
-    /// Ends the review. A fix that is running carries on in the background,
-    /// followed in the status bar.
+    /// Closes the sheet. A clean-up that is running carries on in the
+    /// background, followed in the status bar.
     fn close(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
         cx.emit(CleanupEvent::Done);
     }
 
-    /// What Return does when no control has focus: close a result with
-    /// nothing left to fix, or send a running fix to the background, as
-    /// the default button does. Rewriting files is never one stray
-    /// keystroke away: it takes the Fix button, focused or clicked.
+    /// What Return does in the compact sheet (a scan that found nothing):
+    /// close it, as its default button does. Rewriting files is never one
+    /// stray keystroke away: it takes the Clean Up button, focused or
+    /// clicked.
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.applying() {
-            self.close(cx);
-            return;
-        }
-        if self.scanning && self.rows.is_empty() {
-            return;
-        }
-        if self.chosen().is_empty() {
+        if !self.scanning {
             self.close(cx);
         }
     }
 
-    /// The line under the sheet's title. Counts what was read and what
-    /// could not be, videos and folders alike; "tidy" is only said of files
-    /// that were read, and "every" only of a complete scan. Says when the
-    /// count reaches into subfolders, so it can be squared with the folder's
-    /// own list.
+    /// Moves the table by `rows` (negative for up), or to an end.
+    fn scroll_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+        let last = self.rows.len().saturating_sub(1);
+        // Every row is one height, so the offset says which is at the top.
+        let offset = self.scroll.0.borrow().base_handle.offset().y;
+        let top = (-offset / size::ROW).round() as isize;
+        let to = (top + rows).clamp(0, last as isize) as usize;
+        self.scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// How many rows the table shows at once.
+    fn page(&self) -> isize {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((height / size::ROW).floor() as isize - 1).max(1)
+    }
+
+    /// Page Up, Page Down, Home and End move the table from anywhere in the
+    /// sheet; the arrows too while no control has the keyboard.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() || self.rows.is_empty() {
+            return;
+        }
+        let on_sheet = self.focus.is_focused(window);
+        let rows = match event.keystroke.key.as_str() {
+            "pagedown" => self.page(),
+            "pageup" => -self.page(),
+            "end" => self.rows.len() as isize,
+            "home" => -(self.rows.len() as isize),
+            "down" if on_sheet => 1,
+            "up" if on_sheet => -1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.scroll_by(rows, cx);
+    }
+
+    /// The line under the sheet's title: what was read and what could not
+    /// be, videos and folders alike. Says when the count reaches into
+    /// subfolders, so it can be squared with the folder's own list.
     fn status(&self) -> String {
         let folder = folder_name(&self.root);
         let deep = if self.deep {
@@ -459,25 +1058,8 @@ impl Cleanup {
             ""
         };
         let unreadable = self.unreadable();
-        let flagged = self.files.iter().filter(|f| !f.issues.is_empty()).count();
-        let issues: usize = self.files.iter().map(|f| f.issues.len()).sum();
-        let (fixed_files, fixed_names) = self
-            .files
-            .iter()
-            .filter_map(|f| match &f.state {
-                FileState::Fixed(_, written) => Some(written.len()),
-                _ => None,
-            })
-            .fold((0, 0), |(files, names), n| (files + 1, names + n));
-        let failed = self
-            .files
-            .iter()
-            .filter(|f| matches!(f.state, FileState::Failed(_)))
-            .count();
-        let skipped = self.unread.len();
         let unread = unread_phrase(unreadable, &self.unread);
-        let found = format!("{} to fix in {}", names(issues), videos(flagged));
-        let checked = format!("{} checked{deep}", videos(self.checked));
+        let streams: usize = self.files.iter().map(|file| file.counts.total()).sum();
         let line = |parts: Vec<Option<String>>| {
             parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
         };
@@ -485,286 +1067,846 @@ impl Cleanup {
             (true, None) => format!("Looking for videos in “{folder}” and its subfolders…"),
             (true, Some(total)) => line(vec![
                 Some(format!(
-                    "Checking {} of {}{deep}…",
+                    "Reading {} of {}{deep}…",
                     self.checked,
                     videos(total)
                 )),
-                (issues > 0).then_some(found),
                 unread,
             ]),
             (false, _) if self.checked == 0 => match unread {
                 None => format!("There are no videos in “{folder}” or its subfolders."),
                 Some(unread) => format!("No videos found in “{folder}”, but {unread}."),
             },
-            (false, _) if self.checked == unreadable && skipped == 0 => match unreadable {
-                1 => format!("The video in “{folder}” couldn’t be read."),
-                n => format!("None of the {n} videos in “{folder}”{deep} could be read."),
-            },
-            (false, _) if fixed_names > 0 => line(vec![
-                Some(format!(
-                    "Fixed {} in {}",
-                    names(fixed_names),
-                    videos(fixed_files)
-                )),
-                (failed > 0).then(|| format!("{} not changed", videos(failed))),
+            (false, _) => line(vec![
+                Some(format!("{} in “{folder}”{deep}", videos(self.checked))),
+                (streams > 0).then(|| format::count(streams, "stream")),
                 unread,
             ]),
-            // The scope, then the verdict on a line of its own, so the
-            // sentence never wraps onto a lone word.
-            (false, _) if issues == 0 && unread.is_none() => format!(
-                "Checked {} in “{folder}”{deep}.\nEvery stream name is tidy.",
-                videos(self.checked)
-            ),
-            (false, _) if issues == 0 => line(vec![
-                Some(checked),
-                unread,
-                match (self.checked - unreadable, unreadable > 0) {
-                    (0, _) => None,
-                    (1, true) => Some("the other is tidy".to_owned()),
-                    (n, true) => Some(format!("the other {n} are tidy")),
-                    (1, false) => Some("its names are tidy".to_owned()),
-                    (_, false) => Some("their names are tidy".to_owned()),
-                },
-            ]),
-            (false, _) => line(vec![Some(found), Some(checked), unread]),
         }
     }
 
-    /// Every row of the review. A file is its name, and under it the
-    /// subfolder it is in; each name in it is two lines: the tick, which
-    /// stream, the old name struck through and the new one, then why it was
-    /// flagged, under the old name. Nothing is cut: text that runs out of
-    /// room wraps, so every name can be read, by keyboard focus as well.
-    /// `identity` is the width of the stream column, shared by every row so
-    /// the names line up.
-    fn render_rows(&self, identity: Pixels, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The rules, above the table: what to do with stream names, with
+    /// subtitles and with lower-quality copies, then which films to list.
+    /// Each is one tab stop.
+    fn render_options(&self, cx: &mut Context<Self>) -> Div {
         let t = Theme::of(cx).clone();
-        let busy = self.applying();
-        let jobs = Jobs::global(cx);
-        let entity = cx.entity().downgrade();
-        self.rows
-            .iter()
-            .enumerate()
-            .map(|(r, row)| match *row {
-                Row::File(f) => {
-                    let file = &self.files[f];
-                    let state = div().id(("state", f));
-                    let state = match &file.state {
-                        FileState::Waiting => state,
-                        FileState::Queued => state.text_color(t.secondary_label).child("Waiting"),
-                        FileState::Rewriting(percent) => state
-                            .text_color(t.secondary_label)
-                            .child(format!("Rewriting… {percent}%")),
-                        FileState::Elsewhere => match jobs.read(cx).rewriting(&file.path) {
-                            Some(_) => state
-                                .text_color(t.secondary_label)
-                                .child("Being rewritten")
-                                .tip("Another job is rewriting this file. It’s left out of this review.", None),
-                            None => state
-                                .text_color(t.secondary_label)
-                                .child("Changed elsewhere")
-                                .tip("This file was rewritten while the review was open. Clean up again to check it.", None),
-                        },
-                        FileState::Fixed(..) => state.text_color(t.green).child("Fixed"),
-                        FileState::Failed(message) => state
+        let options = self.options;
+        let this = cx.entity().downgrade();
+        let set = move |change: fn(&mut Options, u8)| {
+            let this = this.clone();
+            move |value: u8, _: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| {
+                    let mut options = this.options;
+                    change(&mut options, value);
+                    this.set_options(options, cx);
+                })
+                .ok();
+            }
+        };
+        let group = |label: &'static str, width: Pixels, control: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(size::GAP_SMALL)
+                .child(
+                    div()
+                        .text_size(text::SMALL)
+                        .line_height(text::SMALL_LINE)
+                        .text_color(t.secondary_label)
+                        .child(label),
+                )
+                .child(div().w(width).child(control))
+        };
+        let names = ui::segmented(
+            "cleanup-names",
+            &[(0u8, "Leave"), (1, "Standard"), (2, "Remove")],
+            match options.names {
+                Names::Leave => 0,
+                Names::Standard => 1,
+                Names::Remove => 2,
+            },
+            set(|options, value| {
+                options.names = match value {
+                    0 => Names::Leave,
+                    1 => Names::Standard,
+                    _ => Names::Remove,
+                }
+            }),
+            cx,
+        );
+        let subtitles = ui::segmented(
+            "cleanup-subtitles",
+            &[(0u8, "Keep All"), (1, "English Only")],
+            match options.subtitles {
+                Subtitles::KeepAll => 0,
+                Subtitles::English => 1,
+            },
+            set(|options, value| {
+                options.subtitles = match value {
+                    0 => Subtitles::KeepAll,
+                    _ => Subtitles::English,
+                }
+            }),
+            cx,
+        );
+        let copies = ui::segmented(
+            "cleanup-copies",
+            &[(0u8, "Keep All"), (1, "Best Only")],
+            match options.copies {
+                Copies::Keep => 0,
+                Copies::RemoveLower => 1,
+            },
+            set(|options, value| {
+                options.copies = match value {
+                    0 => Copies::Keep,
+                    _ => Copies::RemoveLower,
+                }
+            }),
+            cx,
+        );
+        let this = cx.entity().downgrade();
+        let show = ui::segmented(
+            "cleanup-show",
+            &[(Show::All, "All"), (Show::Changes, "Changes")],
+            self.show,
+            move |show, _, cx| {
+                this.update(cx, |this, cx| this.set_show(show, cx)).ok();
+            },
+            cx,
+        );
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_end()
+            .gap_x(size::GAP_GROUP)
+            .gap_y(size::GAP)
+            .px(size::SHEET_PADDING)
+            .pb(size::PANE_PADDING)
+            .child(group("Stream names", size::MODE_SWITCH, names))
+            .child(group("Subtitles", size::MODE_SWITCH_SMALL, subtitles))
+            .child(group("Duplicate tracks", size::MODE_SWITCH_SMALL, copies))
+            .child(div().flex_1())
+            .child(group("Show", size::MODE_SWITCH_SMALL, show))
+    }
+
+    /// The table's titles. Each sorts by its column, and again to reverse;
+    /// each is a tab stop. Before them, the button that unfolds every film.
+    fn render_header(&self, widths: [Pixels; 7], cx: &mut Context<Self>) -> Div {
+        let t = Theme::of(cx).clone();
+        let (sort, ascending) = self.sort;
+        let all = self.all_expanded();
+        let unfold = ui::IconButton::new(
+            "unfold-all",
+            if all {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            if all {
+                "Hide Every Film’s Streams"
+            } else {
+                "Show Every Film’s Streams"
+            },
+        )
+        .accessible_label("Every film’s streams")
+        .pressed(all)
+        .small()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)));
+        let weak = cx.entity().downgrade();
+        let choose = ui::Checkbox::new("choose-all", self.all_chosen())
+            .accessible_label("Clean up every film listed")
+            .disabled(self.applying() || !self.order.iter().any(|f| self.choosable(*f)))
+            .on_toggle(move |_, _, cx| {
+                weak.update(cx, |this, cx| this.choose_all(cx)).ok();
+            });
+        let titles = COLUMNS.iter().zip(widths).map(|(column, width)| {
+            let by = column.sort();
+            ui::column_title(
+                column.title(),
+                column.title(),
+                column.numeric(),
+                (by == sort).then_some(ascending),
+                true,
+                cx,
+            )
+            .flex_none()
+            .w(width)
+            .ml(column.gap())
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(by, cx)))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(size::HEADER_ROW)
+            .px(size::SHEET_PADDING)
+            .bg(t.surface_raised)
+            .border_y(size::HAIRLINE)
+            .border_color(t.separator)
+            .text_size(text::SMALL)
+            .line_height(text::SMALL_LINE)
+            .child(
+                div()
+                    .id("choose-all-slot")
+                    .flex()
+                    .flex_none()
+                    .w(size::CHECKBOX)
+                    .mr(size::GAP)
+                    .child(choose)
+                    .tip("Tick or untick every film listed", None),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CONTROL_SMALL)
+                    .mr(size::GAP)
+                    .child(unfold),
+            )
+            .children(titles)
+    }
+
+    /// What the Changes column says of file `f`: where it stands in a job,
+    /// how its rewrite ended, or what is marked in it.
+    fn render_state(&self, f: usize, cx: &App) -> Stateful<Div> {
+        let t = Theme::of(cx);
+        let file = &self.files[f];
+        let cell = div().id(("state", f)).min_w_0().truncate();
+        match &file.state {
+            FileState::Queued => cell.text_color(t.secondary_label).child("Waiting"),
+            FileState::Rewriting(percent) => cell
+                .text_color(t.secondary_label)
+                .child(format!("Rewriting… {percent}%")),
+            FileState::Reading => cell.text_color(t.secondary_label).child("Reading…"),
+            FileState::Elsewhere => cell
+                .text_color(t.secondary_label)
+                .child("Being rewritten")
+                .tip(
+                    "Another job is rewriting this file. It’s read again when that is done.",
+                    None,
+                ),
+            FileState::Failed(message) => cell
+                .text_color(t.red)
+                .child("Not changed")
+                .tip(message.clone(), None),
+            FileState::Unreadable => cell.text_color(t.orange).child("Couldn’t be read").tip(
+                "Seer couldn’t read this file, so its streams aren’t known.",
+                None,
+            ),
+            FileState::Waiting => {
+                let changes = self.changes(f);
+                match (changes.any(), changes.keeps, file.cleaned) {
+                    (true, false, _) => cell
+                        .text_color(t.orange)
+                        .child("Must keep a stream")
+                        .tip(
+                            "Every stream is marked. A file keeps at least one, so this one is left as it is.",
+                            None,
+                        ),
+                    (true, true, _) => cell
+                        .when(!file.chosen, |this| this.text_color(t.secondary_label))
+                        .child(changes_label(changes.names, changes.streams)),
+                    (false, _, true) => cell.text_color(t.green).child("Cleaned up"),
+                    (false, _, false) => cell,
+                }
+            }
+        }
+    }
+
+    /// A film's row: the chevron that unfolds its streams, its name, year
+    /// and stream count, each kind's count and what they are, then what
+    /// Clean Up would change. Clicking the row unfolds it too.
+    fn render_file(&self, f: usize, widths: [Pixels; 7], cx: &mut Context<Self>) -> AnyElement {
+        let t = Theme::of(cx).clone();
+        let file = &self.files[f];
+        let readable = file.info.is_some();
+        let chevron = readable.then(|| {
+            ui::IconButton::new(
+                ("unfold", f),
+                if file.expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                if file.expanded {
+                    "Hide Streams"
+                } else {
+                    "Show Streams"
+                },
+            )
+            .accessible_label(format!("Streams of {}", file.title))
+            .pressed(file.expanded)
+            .small()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle(f, cx);
+            }))
+        });
+        // A count, then what it counts in secondary; a dash for a kind the
+        // file lacks.
+        let media = |id: &'static str, count: usize, what: &SharedString| {
+            let cell = div()
+                .id((id, f))
+                .flex()
+                .items_center()
+                .gap(size::GAP)
+                .min_w_0();
+            match (readable, count) {
+                (false, _) => cell,
+                (true, 0) => cell.text_color(t.tertiary_label).child("—"),
+                (true, count) => cell
+                    .child(div().flex_none().child(count.to_string()))
+                    .child(
+                        div()
                             .min_w_0()
                             .truncate()
-                            .text_color(t.red)
-                            .child("Not changed")
-                            .tip(message.clone(), None),
-                        FileState::Unreadable => state
-                            .text_color(t.orange)
-                            .child("Couldn’t be read")
-                            .tip("Seer couldn’t read this file, so its stream names weren’t checked.", None),
-                    };
-                    item_row(
-                        ("file", f).into(),
-                        r == 0,
-                        ui::Glyph::Video,
-                        file.name.clone(),
-                        file.folder.clone(),
-                        state.font_features(theme::tabular()),
+                            .text_color(t.secondary_label)
+                            .child(what.clone()),
+                    )
+                    .tip(what.clone(), None),
+            }
+        };
+        let cell = |column: Column, content: AnyElement| {
+            let width = widths[COLUMNS.iter().position(|c| *c == column).unwrap_or(0)];
+            div()
+                .flex()
+                .flex_none()
+                .w(width)
+                .ml(column.gap())
+                .min_w_0()
+                .when(column.numeric(), |this| this.justify_end())
+                .child(content)
+        };
+        // Its tick, once something in it is marked: only ticked films are
+        // cleaned up.
+        let weak = cx.entity().downgrade();
+        let choose = (self.choosable(f) || (file.chosen && !file.open() && self.changes(f).any()))
+            .then(|| {
+                ui::Checkbox::new(("choose", f), file.chosen)
+                    .accessible_label(format!("Clean up {}", file.title))
+                    .disabled(self.applying() || !file.open())
+                    .on_toggle(move |on, window, cx| {
+                        let run = window.modifiers().shift;
+                        weak.update(cx, |this, cx| this.choose(f, on, run, cx)).ok();
+                    })
+            });
+        let year = file.year.map(|year| year.to_string()).unwrap_or_default();
+        let streams = match readable {
+            true => file.counts.total().to_string(),
+            false => String::new(),
+        };
+        div()
+            .id(("film", f))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .px(size::SHEET_PADDING)
+            .font_features(theme::tabular())
+            .when(readable, |this| {
+                this.on_click(cx.listener(move |this, _, _, cx| this.toggle(f, cx)))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CHECKBOX)
+                    .mr(size::GAP)
+                    .children(choose),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CONTROL_SMALL)
+                    .mr(size::GAP)
+                    .children(chevron),
+            )
+            .child(cell(
+                Column::Name,
+                div()
+                    .id(("name", f))
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(file.title.clone())
+                    .tip(file.place.clone(), None)
+                    .into_any_element(),
+            ))
+            .child(cell(
+                Column::Year,
+                div()
+                    .text_color(t.secondary_label)
+                    .child(year)
+                    .into_any_element(),
+            ))
+            .child(cell(
+                Column::Streams,
+                div().child(streams).into_any_element(),
+            ))
+            .child(cell(
+                Column::Video,
+                media("video", file.counts.video, &file.summary[0]).into_any_element(),
+            ))
+            .child(cell(
+                Column::Audio,
+                media("audio", file.counts.audio, &file.summary[1]).into_any_element(),
+            ))
+            .child(cell(
+                Column::Subtitles,
+                media("subtitles", file.counts.subtitle, &file.summary[2]).into_any_element(),
+            ))
+            .child(cell(
+                Column::Changes,
+                self.render_state(f, cx)
+                    .text_size(text::SMALL)
+                    .into_any_element(),
+            ))
+            .into_any_element()
+    }
+
+    /// A row under an unfolded film, for one of its streams or for its own
+    /// title: what it is, its name (struck through, with the new one, when
+    /// it is marked to be renamed), why a rule marked it, then its marks:
+    /// Rename, where a name can change, and Remove.
+    #[allow(clippy::too_many_arguments)]
+    fn render_detail(
+        &self,
+        f: usize,
+        key: usize,
+        what: (String, String),
+        rename: Option<&Rename>,
+        title: Option<&str>,
+        stream: Option<usize>,
+        widths: [Pixels; 7],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = Theme::of(cx).clone();
+        let file = &self.files[f];
+        let locked = self.applying() || !file.open();
+        let removing = stream.is_some_and(|index| self.removing(f, index));
+        let renaming = rename.is_some_and(|rename| self.renaming(f, rename));
+        let spoken = match what.1.is_empty() {
+            true => what.0.clone(),
+            false => format!("{}, {}", what.0, what.1),
+        };
+        // Why a rule marked it; nothing for a mark made by hand.
+        let reason = match (removing, renaming) {
+            (true, _) => stream
+                .and_then(|index| file.plan.removal(index))
+                .map(|why| why.label()),
+            (false, true) => rename
+                .and_then(|rename| rename.flagged)
+                .map(|reason| reason.label()),
+            (false, false) => None,
+        };
+        let no_name = || SharedString::new_static("No name");
+        let old: SharedString = match rename {
+            Some(rename) => rename.current.clone().map_or_else(no_name, Into::into),
+            None => title
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map_or_else(no_name, |title| title.to_owned().into()),
+        };
+        let new: Option<SharedString> =
+            rename.map(|rename| rename.new.clone().map_or_else(no_name, Into::into));
+        // A name that will be replaced is struck through and its new name
+        // reads as the result; one that stays reads as it is, with what is
+        // on offer after it in secondary.
+        let named = rename.is_some_and(|rename| rename.current.is_some()) || title.is_some();
+        // The whole of it, for a name too long for its row.
+        let full: Option<SharedString> = match (&new, named) {
+            (Some(new), _) if !removing => Some(format!("{old} → {new}").into()),
+            (_, true) => Some(old.clone()),
+            _ => None,
+        };
+        let name = div()
+            .id(("names", key))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(size::GAP)
+            .when_some(full, |this, full| this.tip(full, None))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(match (renaming || removing, named) {
+                        (false, true) => t.label,
+                        _ => t.secondary_label,
+                    })
+                    .when(renaming || removing, |this| this.line_through())
+                    // A stream that is going has no name to strike out
+                    // unless it was given one.
+                    .when(named || !removing, |this| this.child(old.clone())),
+            )
+            .when_some(new.clone().filter(|_| !removing), |this, new| {
+                this.child(div().flex_none().text_color(t.secondary_label).child("→"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if renaming { t.label } else { t.secondary_label })
+                            .child(new),
+                    )
+            });
+        let weak = cx.entity().downgrade();
+        let rename_mark = rename.map(|rename| {
+            let target = rename.target;
+            let entity = weak.clone();
+            let words = spoken_edit(
+                &spoken,
+                &old,
+                new.as_deref().unwrap_or("No name"),
+                rename.flagged.map(|reason| reason.label()),
+            );
+            ui::Checkbox::new(("rename", key), renaming)
+                .accessible_label(words)
+                .disabled(locked || removing)
+                .label(div().child("Rename"))
+                .on_toggle(move |on, _, cx| {
+                    entity
+                        .update(cx, |this, cx| {
+                            this.renames.insert((f, target), on);
+                            this.marked(f, cx);
+                        })
+                        .ok();
+                })
+        });
+        let remove_mark = stream.map(|index| {
+            let entity = weak.clone();
+            ui::Checkbox::new(("remove", key), removing)
+                .accessible_label(format!("Remove {spoken}"))
+                .when(removing, |this| {
+                    this.accessible_description("Will be removed")
+                })
+                .disabled(locked)
+                .label(div().child("Remove"))
+                .on_toggle(move |on, window, cx| {
+                    let run = window.modifiers().shift;
+                    entity
+                        .update(cx, |this, cx| this.mark_stream(f, index, on, run, cx))
+                        .ok();
+                })
+        });
+        // The stream's own column runs under Name, Year and Streams, so
+        // its name starts where the film's media columns do.
+        let lead = widths[0] + Column::Year.gap() + widths[1] + Column::Streams.gap() + widths[2];
+        div()
+            .id(("detail", key))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .pl(size::SHEET_PADDING + row_lead())
+            .pr(size::SHEET_PADDING)
+            .bg(t.fill)
+            .font_features(theme::tabular())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(lead)
+                    .min_w_0()
+                    .gap(size::GAP)
+                    .when(removing, |this| this.line_through())
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(if removing { t.secondary_label } else { t.label })
+                            .child(what.0),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.secondary_label)
+                            .child(what.1),
+                    ),
+            )
+            .child(name.ml(Column::Video.gap()))
+            .when_some(reason, |this, reason| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .ml(size::COLUMN_GAP)
+                        .text_size(text::SMALL)
+                        .text_color(t.secondary_label)
+                        .child(reason),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CLEANUP_MARK)
+                    .ml(size::COLUMN_GAP)
+                    .children(rename_mark),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CLEANUP_MARK)
+                    .children(remove_mark),
+            )
+            .into_any_element()
+    }
+
+    /// The first row under an unfolded film with many streams: marks all
+    /// of them, or all its subtitles, to be removed, or none, so the few to
+    /// keep can be unticked instead of the many to remove ticked.
+    fn render_marks(&self, f: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = Theme::of(cx).clone();
+        let file = &self.files[f];
+        let locked = self.applying() || !file.open();
+        let (mut subtitles, mut marked) = (0, 0);
+        for stream in file.info.iter().flat_map(|info| &info.streams) {
+            subtitles += usize::from(stream.kind == StreamKind::Subtitle);
+            marked += usize::from(self.removing(f, stream.index));
+        }
+        let button = |id: &'static str, label: &'static str| {
+            ui::Button::new((id, f), label).small().disabled(locked)
+        };
+        div()
+            .id(("marks", f))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .pl(size::SHEET_PADDING + row_lead())
+            .pr(size::SHEET_PADDING)
+            .gap(size::GAP)
+            .bg(t.fill)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(text::SMALL)
+                    .text_color(t.secondary_label)
+                    .child("Mark to remove, then untick what to keep"),
+            )
+            .child(button("mark-all", "Mark All").on_click(
+                cx.listener(move |this, _, _, cx| this.mark_streams(f, |_| true, true, cx)),
+            ))
+            .when(subtitles > 1, |this| {
+                this.child(
+                    button("mark-subtitles", "Mark Subtitles").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.mark_streams(f, |s| s.kind == StreamKind::Subtitle, true, cx)
+                        },
+                    )),
+                )
+            })
+            .child(
+                button("unmark-all", "Unmark All")
+                    .disabled(locked || marked == 0)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.mark_streams(f, |_| true, false, cx)
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The rows in `range`, as the list asks for them.
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let widths = column_widths(table_room(window));
+        range
+            .map(|r| match self.rows[r] {
+                Row::File(f) => self.render_file(f, widths, cx),
+                Row::Marks(f) => self.render_marks(f, cx),
+                Row::Title(f) => {
+                    let rename = self.files[f].plan.rename(Target::Container).cloned();
+                    self.render_detail(
+                        f,
+                        detail_key(f, None),
+                        ("File title".to_owned(), String::new()),
+                        rename.as_ref(),
+                        None,
+                        None,
+                        widths,
                         cx,
                     )
                 }
-                Row::Issue(f, i) => {
-                    let file = &self.files[f];
-                    let issue = &file.issues[i];
-                    // In a fixed file only what was written shows as fixed.
-                    let (fix, ticked, locked) = match &file.state {
-                        FileState::Fixed(fix, written) => (*fix, written.contains(&i), true),
-                        _ => (self.fix, !self.skipped.contains(&(f, i)), busy || !file.open()),
+                Row::Stream(f, s) => {
+                    let Some(info) = self.files[f].info.clone() else {
+                        return div().h(size::ROW).into_any_element();
                     };
-                    // A ticked name is struck through and its new name
-                    // reads as the result; an unticked one stays as is.
-                    let (old_ink, new_ink) = match ticked {
-                        true => (t.secondary_label, t.label),
-                        false => (t.label, t.secondary_label),
-                    };
-                    let new_name: SharedString = match fix {
-                        Fix::Standard => issue.standard.clone(),
-                        Fix::Remove => None,
-                    }
-                    .unwrap_or_else(|| "No name".into())
-                    .into();
-                    let old_name: SharedString = issue.current.clone().into();
-                    // What a screen reader says beside the tick's state:
-                    // which stream, the edit, why, and whether it is done.
-                    let spoken = spoken_edit(
-                        &file.streams[i],
-                        &old_name,
-                        &new_name,
-                        issue.reason.label(),
-                        file.fixed() && ticked,
-                    );
-                    let entity = entity.clone();
-                    // Names take the room they need; when the row runs out
-                    // they wrap onto more lines rather than being cut.
-                    let line = div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(size::GAP)
-                        .child(
-                            div()
-                                .w(identity)
-                                .flex_none()
-                                .text_color(t.secondary_label)
-                                .child(file.streams[i].clone()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_color(old_ink)
-                                .when(ticked, |this| this.line_through())
-                                .child(old_name),
-                        )
-                        .child(div().flex_none().text_color(t.secondary_label).child("→"))
-                        .child(div().min_w_0().text_color(new_ink).child(new_name));
-                    div()
-                        .id(("issue", r))
-                        .w_full()
-                        .pl(size::SHEET_PADDING + size::ICON + size::GAP)
-                        .pr(size::SHEET_PADDING)
-                        .py(size::GAP_SMALL)
-                        .flex()
-                        .flex_col()
-                        .gap(size::GAP_TINY)
-                        .child(
-                            ui::Checkbox::new(("tick", r), ticked)
-                                .accessible_label(spoken)
-                                .disabled(locked)
-                                .label(line)
-                                .on_toggle(move |on, _, cx| {
-                                    entity
-                                        .update(cx, |this, cx| {
-                                            match on {
-                                                true => this.skipped.remove(&(f, i)),
-                                                false => this.skipped.insert((f, i)),
-                                            };
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                }),
-                        )
-                        .child(
-                            div()
-                                .pl(size::CHECKBOX + size::GAP + identity + size::GAP)
-                                .text_size(text::SMALL)
-                                .line_height(text::SMALL_LINE)
-                                .text_color(t.secondary_label)
-                                .child(issue.reason.label()),
-                        )
-                        .into_any_element()
+                    let stream = &info.streams[s];
+                    let rename = self.files[f]
+                        .plan
+                        .rename(Target::Stream(stream.index))
+                        .cloned();
+                    self.render_detail(
+                        f,
+                        detail_key(f, Some(s)),
+                        stream_label(&info, stream),
+                        rename.as_ref(),
+                        stream.title.as_deref(),
+                        Some(stream.index),
+                        widths,
+                        cx,
+                    )
                 }
-                Row::Unread(u) => {
-                    let place = &self.unread[u];
-                    let (glyph, why) = match place.folder {
-                        true => (
-                            ui::Glyph::Folder,
-                            "Seer couldn’t open this folder, so the videos in it weren’t checked.",
-                        ),
-                        false => (
-                            ui::Glyph::Other,
-                            "Seer couldn’t tell what this item is, so it wasn’t checked.",
-                        ),
-                    };
-                    let (name, folder) = match place.path == self.root {
-                        true => (folder_name(&self.root), None),
-                        false => self::place(&place.path, &self.root),
-                    };
-                    let state = div()
-                        .id(("unread-state", u))
-                        .text_color(t.orange)
-                        .child("Couldn’t be read")
-                        .tip(why, None);
-                    item_row(("unread", u).into(), r == 0, glyph, name, folder, state, cx)
-                }
+                Row::Unread(u) => self.render_unread(u, cx),
             })
             .collect()
     }
+
+    /// A folder or item the scan could not look into.
+    fn render_unread(&self, u: usize, cx: &App) -> AnyElement {
+        let t = Theme::of(cx);
+        let place = &self.unread[u];
+        let (glyph, why) = match place.folder {
+            true => (
+                ui::Glyph::Folder,
+                "Seer couldn’t open this folder, so the videos in it weren’t read.",
+            ),
+            false => (
+                ui::Glyph::Other,
+                "Seer couldn’t tell what this item is, so it wasn’t read.",
+            ),
+        };
+        let name = match place.path == self.root {
+            true => folder_name(&self.root),
+            false => place
+                .path
+                .strip_prefix(&self.root)
+                .unwrap_or(&place.path)
+                .display()
+                .to_string(),
+        };
+        div()
+            .id(("unread", u))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .px(size::SHEET_PADDING)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CONTROL_SMALL)
+                    .ml(size::CHECKBOX + size::GAP)
+                    .mr(size::GAP)
+                    .child(ui::kind_glyph(glyph, None, cx)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .id(("unread-state", u))
+                    .flex_none()
+                    .text_size(text::SMALL)
+                    .text_color(t.orange)
+                    .child("Couldn’t be read")
+                    .tip(why, None),
+            )
+            .into_any_element()
+    }
 }
 
-/// A review row as words, for assistive technology: "Audio 2 · AAC · Tamil:
-/// “www.site.io” to “Mono AAC”. Contains a web address." The tick's own
+/// The room the table's columns share in the sheet: the sheet's width less
+/// its margins and the chevron that leads each row.
+fn table_room(window: &Window) -> Pixels {
+    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+    sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2. - row_lead()
+}
+
+/// What comes before a row's columns: its tick, then its chevron.
+fn row_lead() -> Pixels {
+    size::CHECKBOX + size::GAP + size::CONTROL_SMALL + size::GAP
+}
+
+/// A number that tells the rows under file `f` apart, for their ids:
+/// stream `s`, or the file's own title.
+fn detail_key(f: usize, s: Option<usize>) -> usize {
+    (f << 12) | s.map_or(0, |s| s + 1)
+}
+
+/// What the Changes column says of a file with marks: "Rename 2", "Remove
+/// 3", "Rename 2 · Remove 3".
+fn changes_label(names: usize, streams: usize) -> String {
+    let parts: Vec<String> = [(names, "Rename"), (streams, "Remove")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, verb)| format!("{verb} {n}"))
+        .collect();
+    parts.join(" · ")
+}
+
+/// What Clean Up will do, for the footer: "12 names to fix and 240 streams
+/// to remove in 96 videos."
+fn plan_note(totals: Totals) -> String {
+    let parts: Vec<String> = [
+        (totals.names, "name", "fix"),
+        (totals.streams, "stream", "remove"),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, noun, verb)| format!("{} to {verb}", format::count(n, noun)))
+    .collect();
+    let rest = match totals.unticked {
+        0 => String::new(),
+        n => format!(" {n} more not ticked."),
+    };
+    format!("{} in {}.{rest}", parts.join(" and "), videos(totals.files))
+}
+
+/// A stream in words a person can match to the file: its kind, numbered
+/// among streams of that kind when there is more than one, then what it is
+/// and how it is flagged. ("Audio 2", "Stereo AAC Tamil · Default"),
+/// ("Subtitle 3", "French · SRT"), ("Video", "1080p H.264").
+fn stream_label(info: &MediaInfo, stream: &Stream) -> (String, String) {
+    let siblings: Vec<usize> = info.streams_of(stream.kind).map(|s| s.index).collect();
+    let kind = match siblings.iter().position(|&s| s == stream.index) {
+        Some(n) if siblings.len() > 1 => format!("{} {}", stream.kind.label(), n + 1),
+        _ => stream.kind.label().to_owned(),
+    };
+    let mut parts = vec![cleanup::stream_summary(stream)];
+    // A subtitle that says its language is named by it; its format follows.
+    if stream.kind == StreamKind::Subtitle && stream.language.is_some() {
+        parts.push(format::codec(&stream.codec));
+    }
+    let flags = [
+        (stream.flags.default && siblings.len() > 1, "Default"),
+        (stream.flags.commentary, "Commentary"),
+        (stream.flags.original, "Original"),
+        (stream.flags.dub, "Dub"),
+    ];
+    parts.extend(
+        flags
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, flag)| flag.to_owned()),
+    );
+    (kind, parts.join(" · "))
+}
+
+/// A rename as words, for assistive technology: "Audio 2, Stereo AAC Tamil:
+/// “www.site.io” to “Stereo AAC”. Contains a web address." The mark's own
 /// state is announced with it.
-fn spoken_edit(stream: &str, old: &str, new: &str, reason: &str, fixed: bool) -> String {
-    let done = if fixed { " Fixed." } else { "" };
-    format!("{stream}: “{old}” to “{new}”. {reason}.{done}")
-}
-
-/// A row of the review naming a file or a place: Seer's own glyph for it,
-/// as the file list draws it, its name over the subfolder it is in (two
-/// files may share a name in different subfolders), and its `state` at the
-/// end. A hairline sets off every row but the first.
-fn item_row(
-    id: ElementId,
-    first: bool,
-    glyph: ui::Glyph,
-    name: String,
-    folder: Option<String>,
-    state: Stateful<Div>,
-    cx: &App,
-) -> AnyElement {
-    let t = Theme::of(cx);
-    div()
-        .id(id)
-        .min_h(size::ROW)
-        .w_full()
-        .px(size::SHEET_PADDING)
-        .py(size::GAP_TINY)
-        .flex()
-        .items_center()
-        .gap(size::GAP)
-        .when(!first, |this| {
-            this.border_t(size::HAIRLINE).border_color(t.separator)
-        })
-        .child(ui::kind_glyph(glyph, None, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                .when_some(folder, |this, folder| {
-                    this.child(
-                        div()
-                            .text_size(text::SMALL)
-                            .line_height(text::SMALL_LINE)
-                            .text_color(t.secondary_label)
-                            .child(folder),
-                    )
-                }),
-        )
-        .child(state.flex_none().text_size(text::SMALL))
-        .into_any_element()
+fn spoken_edit(stream: &str, old: &str, new: &str, reason: Option<&str>) -> String {
+    let reason = reason
+        .map(|reason| format!(" {reason}."))
+        .unwrap_or_default();
+    format!("{stream}: “{old}” to “{new}”.{reason}")
 }
 
 /// What could not be read, for the status line: "1 couldn’t be read" when
-/// it is only videos (it follows "7 videos checked"), else each kind named,
-/// "1 video and 1 folder couldn’t be read". `None` when everything was read.
+/// it is only videos (it follows "7 videos"), else each kind named, "1
+/// video and 1 folder couldn’t be read". `None` when everything was read.
 fn unread_phrase(videos_unread: usize, places: &[Unread]) -> Option<String> {
     let folders = places.iter().filter(|place| place.folder).count();
     let items = places.len() - folders;
@@ -792,78 +1934,26 @@ fn videos(n: usize) -> String {
     format::count(n, "video")
 }
 
-/// The Fix button's label, from the names it will rewrite.
-fn fix_label(names: usize) -> String {
-    format!("Fix {}", format::count(names, "Name"))
-}
-
-fn names(n: usize) -> String {
-    format::count(n, "name")
-}
-
-/// A file's name, and the folder it is in below `root` (`None` when it is
-/// right in `root`).
-fn place(path: &Path, root: &Path) -> (String, Option<String>) {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    let folder = path
-        .parent()
-        .and_then(|parent| parent.strip_prefix(root).ok())
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .map(|folder| folder.display().to_string());
-    (name, folder)
-}
-
-/// Which stream an issue is about, in words a person can match to the
-/// file: the kind, its number among streams of that kind when there is more
-/// than one, the codec, and the language when the file says.
-/// "Audio 2 · AAC · Tamil", "Video · H.264", "File title".
-fn stream_identity(issue: &Issue, info: &MediaInfo) -> String {
-    let Target::Stream(index) = issue.target else {
-        return issue.label.clone();
-    };
-    let Some(stream) = info.streams.iter().find(|s| s.index == index) else {
-        return issue.label.clone();
-    };
-    let siblings: Vec<usize> = info
-        .streams
-        .iter()
-        .filter(|s| s.kind == stream.kind)
-        .map(|s| s.index)
-        .collect();
-    let kind = match siblings.iter().position(|&s| s == index) {
-        Some(n) if siblings.len() > 1 => format!("{} {}", stream.kind.label(), n + 1),
-        _ => stream.kind.label().to_owned(),
-    };
-    let mut parts = vec![kind, format::codec(&stream.codec)];
-    parts.extend(
-        stream
-            .language
-            .as_deref()
-            .map(str::trim)
-            .filter(|code| !code.is_empty() && !code.eq_ignore_ascii_case("und"))
-            .map(format::language),
-    );
-    parts.join(" · ")
-}
-
 impl Render for Cleanup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let chosen = self.chosen();
-        let names: usize = chosen.iter().map(|(_, issues)| issues.len()).sum();
+        let t = Theme::of(cx).clone();
         let this = cx.entity().downgrade();
         let (dismiss, confirm) = (this.clone(), this.clone());
+        // A control that had the keyboard may have scrolled out of the
+        // table: the sheet takes the keyboard back, so its keys still work.
+        if !self.focus.contains_focused(window, cx) {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
 
         let mut sheet = ui::Sheet::new(
             "clean-up",
-            platform::label(Command::CleanUpStreamNames).trim_end_matches('…'),
+            platform::label(Command::CleanUp).trim_end_matches('…'),
         )
         .status(self.status())
         .focus(&self.focus)
         .on_dismiss(move |_, cx| {
-            // Escape closes; a running fix carries on in the background.
+            // Escape closes; a running clean-up carries on in the background.
             dismiss.update(cx, |this, cx| this.close(cx)).ok();
         })
         .on_confirm(move |_, cx| {
@@ -873,80 +1963,79 @@ impl Render for Cleanup {
         let close = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             ui::Button::new(id, label).on_click(cx.listener(|this, _, _, cx| this.close(cx)))
         };
-        // While the scan runs: how far it has got, and the way to stop it.
-        let scanning = |sheet: ui::Sheet, cx: &mut Context<Self>| {
-            let fraction = match self.total {
-                Some(total) if total > 0 => self.checked as f32 / total as f32,
-                _ => 0.,
-            };
-            sheet
-                .note(ui::progress_bar(fraction, cx))
-                .button(close("cancel-cleanup", "Cancel", cx))
+        let fraction = match self.total {
+            Some(total) if total > 0 => self.checked as f32 / total as f32,
+            _ => 0.,
         };
 
-        if self.rows.is_empty() {
-            // Still looking, or nothing to fix: the compact sheet, with no
-            // list, no mode and no warning. It keeps its width from the
-            // scan to the result; it widens only when there are rows.
+        if self.files.is_empty() && self.unread.is_empty() {
+            // Still looking, or nothing found: the compact sheet, with no
+            // table and no rules.
             return match self.scanning {
-                true => scanning(sheet, cx),
+                true => sheet.note(ui::progress_bar(fraction, cx)).button(close(
+                    "cancel-cleanup",
+                    "Cancel",
+                    cx,
+                )),
                 false => sheet.button(close("close-cleanup", "Done", cx).primary()),
-            };
+            }
+            .into_any_element();
         }
 
-        // The stream column is as wide as its widest entry, with a little
-        // room for rounding so that entry is never the one that wraps, up to
-        // a third of the sheet; every old name starts on one edge. An
-        // identity wider than that wraps inside its column.
-        let viewport = window.viewport_size();
-        let sheet_width = size::SHEET_WIDTH.min(viewport.width - size::SHEET_GUTTER * 2.);
-        let identity = self
-            .files
-            .iter()
-            .flat_map(|file| &file.streams)
-            .map(|stream| {
-                ui::text_width(stream, text::BODY, FontWeight::NORMAL, window) + size::GAP
-            })
-            .fold(size::ISSUE_LABEL, |widest, width| widest.max(width))
-            .min(sheet_width / 3.);
-        let has_issues = self.files.iter().any(|file| !file.issues.is_empty());
-        if has_issues {
-            sheet = sheet
-                .accessory_stops(1)
-                .accessory(div().w(size::MODE_SWITCH).child(ui::segmented(
-                    "cleanup-fix",
-                    &[
-                        (Fix::Standard, "Standard Names"),
-                        (Fix::Remove, "Remove Names"),
-                    ],
-                    self.fix,
-                    move |fix, _, cx| {
-                        this.update(cx, |this, cx| {
-                            if !this.applying() {
-                                this.fix = fix;
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                    },
-                    cx,
-                )));
-        }
-        // The sheet's body scrolls once the rows outgrow it.
-        sheet = sheet.bleed().body(
+        let widths = column_widths(table_room(window));
+        let table = match self.rows.is_empty() {
+            true => div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(t.secondary_label)
+                .child(match self.scanning {
+                    true => "No changes found yet.",
+                    false => "Nothing to change with these rules. Show All lists every video.",
+                })
+                .into_any_element(),
+            false => uniform_list(
+                "cleanup-rows",
+                self.rows.len(),
+                cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
+            )
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element(),
+        };
+        sheet = sheet.fill().body(
             div()
-                .w_full()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
                 .text_size(text::BODY)
                 .line_height(text::BODY_LINE)
-                .children(self.render_rows(identity, cx)),
+                .child(self.render_options(cx))
+                .child(self.render_header(widths, cx))
+                .child(
+                    div().relative().flex_1().min_h_0().child(table).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
+                    ),
+                ),
         );
 
-        // While the fix runs: which file it is on, and either way out of
-        // the sheet. Running it in the background closes the sheet and
-        // leaves the job to the status bar's activity.
-        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+        let totals = self.totals();
+        let label = match totals.files {
+            0 => "Clean Up".to_owned(),
+            n => format!("Clean Up {}", format::count(n, "Video")),
+        };
+        let sheet = if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            // While it runs: which file it is on, and either way out of the
+            // sheet. Running it in the background closes the sheet and
+            // leaves the job to the status bar's activity.
             let detail = run.progress.detail();
             let stopping = run.progress.cancelled();
             let total = detail.items;
@@ -958,10 +2047,10 @@ impl Render for Cleanup {
                     at.min(total)
                 ),
             };
-            return sheet
+            sheet
                 .note(div().font_features(theme::tabular()).child(note))
                 .button(
-                    ui::Button::new("stop-cleanup", JobKind::FixNames { names: 0 }.stop_label())
+                    ui::Button::new("stop-cleanup", JobKind::rewrite(1, 1).stop_label())
                         .disabled(stopping)
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 )
@@ -969,65 +2058,88 @@ impl Render for Cleanup {
                     ui::Button::new("background-cleanup", "Run in Background")
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                );
-        }
-
-        // Rows arrive while the scan runs; the review is approved once it is
-        // whole, so Fix waits for the scan.
-        if self.scanning {
-            let sheet = scanning(sheet, cx);
-            return match names {
-                0 => sheet,
-                n => sheet.button(
-                    ui::Button::new("apply-cleanup", fix_label(n))
+                )
+        } else if self.scanning {
+            // Rows arrive while the scan runs; the table is approved once
+            // it is whole, so Clean Up waits for the scan.
+            sheet
+                .note(ui::progress_bar(fraction, cx))
+                .button(close("cancel-cleanup", "Cancel", cx))
+                .button(
+                    ui::Button::new("apply-cleanup", label)
                         .primary()
                         .disabled(true),
+                )
+        } else if totals.files == 0 {
+            // Nothing marked, or everything done.
+            let cleaned = self.files.iter().filter(|file| file.cleaned).count();
+            let note = match (totals.unticked, cleaned, totals.emptied) {
+                (0, 0, 0) => {
+                    "Nothing is marked. Unfold a video to rename or remove its streams.".to_owned()
+                }
+                (0, 0, _) => "A file keeps at least one stream.".to_owned(),
+                (0, n, _) => format!("Cleaned up {}.", videos(n)),
+                (n, 0, _) => {
+                    format!("No video is ticked. Tick the ones to clean up; {n} have changes.")
+                }
+                (n, cleaned, _) => format!(
+                    "Cleaned up {}. {n} more with changes not ticked.",
+                    videos(cleaned)
                 ),
             };
-        }
-
-        if names == 0 {
-            // Everything fixed, everything unticked, or nothing readable.
-            if !has_issues {
-                sheet = sheet.note(match (self.unread.is_empty(), self.unreadable() > 0) {
-                    (true, _) => "Names in a file Seer can’t read aren’t checked.",
-                    (false, false) => "Videos in a folder Seer can’t read aren’t checked.",
-                    (false, true) => "Names in files and folders Seer can’t read aren’t checked.",
-                });
-            }
-            return sheet.button(close("close-cleanup", "Done", cx).primary());
-        }
-
-        let files = chosen.len();
-        let label = fix_label(names);
-        let trash = platform::trash();
-        // Short enough for one line beside the buttons.
-        let consequence = match files {
-            1 => format!("Rewritten without re-encoding. The original goes to the {trash}."),
-            _ => format!("Rewritten without re-encoding. Originals go to the {trash}."),
+            sheet
+                .note(note)
+                .button(close("close-cleanup", "Done", cx).primary())
+        } else {
+            let trash = platform::trash();
+            let originals = match totals.files {
+                1 => format!("The original goes to the {trash}."),
+                _ => format!("Originals go to the {trash}."),
+            };
+            sheet
+                .note(format!(
+                    "{} Rewritten without re-encoding. {originals}",
+                    plan_note(totals)
+                ))
+                .button(close(
+                    "close-cleanup",
+                    if self.files.iter().any(|file| file.cleaned) {
+                        "Done"
+                    } else {
+                        "Cancel"
+                    },
+                    cx,
+                ))
+                .button(
+                    ui::Button::new("apply-cleanup", label)
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+                )
         };
-        sheet
-            .note(consequence)
-            .button(close(
-                "close-cleanup",
-                if self.any_fixed() { "Done" } else { "Cancel" },
-                cx,
-            ))
-            .button(
-                ui::Button::new("apply-cleanup", label)
-                    .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
-            )
+        // The sheet covers the window; the keys that move its table are
+        // heard from anywhere in it.
+        div()
+            .absolute()
+            .inset_0()
+            .on_key_down(cx.listener(Self::key_down))
+            .child(sheet)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
-    use super::{place, spoken_edit, stream_identity, unread_phrase, worth_reviewing};
+    use super::{
+        Column, Sort, SortFacts, Totals, changes_label, column_widths, compare, plan_note,
+        spoken_edit, stream_label, unread_phrase, worth_reviewing,
+    };
+    use crate::theme::size;
+    use gpui_kit::px;
+    use seer_core::cleanup::Counts;
     use seer_core::fs::{Entry, Kind};
     use seer_core::probe::{MediaInfo, Stream, StreamKind};
-    use seer_core::titles::{self, Unread};
+    use seer_core::titles::Unread;
     use std::path::{Path, PathBuf};
 
     fn entry(name: &str, kind: Kind, hidden: bool) -> Entry {
@@ -1053,23 +2165,9 @@ mod tests {
         assert!(worth_reviewing([&notes, &video]));
     }
 
-    #[test]
-    fn a_file_in_a_subfolder_says_which() {
-        let root = Path::new("/media");
-        assert_eq!(
-            place(Path::new("/media/Trip.mkv"), root),
-            ("Trip.mkv".to_owned(), None)
-        );
-        assert_eq!(
-            place(Path::new("/media/Holiday 2025/Day 1/Trip.mkv"), root),
-            ("Trip.mkv".to_owned(), Some("Holiday 2025/Day 1".to_owned()))
-        );
-    }
-
     fn stream(index: usize, kind: StreamKind, codec: &str, language: Option<&str>) -> Stream {
         Stream {
             language: language.map(str::to_owned),
-            title: Some("www.rips.example".into()),
             channels: Some(2),
             ..Stream::new(index, kind, codec)
         }
@@ -1077,31 +2175,39 @@ mod tests {
 
     #[test]
     fn streams_are_told_apart_by_number_and_language() {
+        let mut default = stream(1, StreamKind::Audio, "aac", Some("hin"));
+        default.flags.default = true;
+        let mut forced = stream(4, StreamKind::Subtitle, "subrip", Some("eng"));
+        forced.flags.forced = true;
         let info = MediaInfo {
             container: "matroska".into(),
             container_description: "Matroska".into(),
             duration: 60.,
-            tags: vec![("title".into(), "www.rips.example".into())],
             streams: vec![
-                stream(0, StreamKind::Video, "h264", Some("und")),
-                stream(1, StreamKind::Audio, "aac", Some("hin")),
+                stream(0, StreamKind::Video, "h264", None),
+                default,
                 stream(2, StreamKind::Audio, "aac", Some("tam")),
                 stream(3, StreamKind::Subtitle, "subrip", None),
+                forced,
             ],
             ..Default::default()
         };
-        let names: Vec<String> = titles::review(&info)
+        let labels: Vec<String> = info
+            .streams
             .iter()
-            .map(|issue| stream_identity(issue, &info))
+            .map(|stream| {
+                let (kind, what) = stream_label(&info, stream);
+                format!("{kind}: {what}")
+            })
             .collect();
         assert_eq!(
-            names,
+            labels,
             [
-                "File title",
-                "Video · H.264",
-                "Audio 1 · AAC · Hindi",
-                "Audio 2 · AAC · Tamil",
-                "Subtitle · SRT",
+                "Video: H.264",
+                "Audio 1: Stereo AAC Hindi · Default",
+                "Audio 2: Stereo AAC Tamil",
+                "Subtitle 1: SRT",
+                "Subtitle 2: English Forced · SRT",
             ]
         );
     }
@@ -1133,16 +2239,125 @@ mod tests {
     }
 
     #[test]
-    fn a_review_row_reads_as_one_sentence() {
+    fn a_rename_reads_as_one_sentence() {
         assert_eq!(
             spoken_edit(
-                "Audio 2 · AAC · Tamil",
+                "Audio 2, Stereo AAC Tamil",
                 "www.site.io",
-                "Mono AAC",
-                "Contains a web address",
-                false
+                "Stereo AAC",
+                Some("Contains a web address")
             ),
-            "Audio 2 · AAC · Tamil: “www.site.io” to “Mono AAC”. Contains a web address."
+            "Audio 2, Stereo AAC Tamil: “www.site.io” to “Stereo AAC”. Contains a web address."
         );
+        assert_eq!(
+            spoken_edit("Audio", "No name", "Mono AAC", None),
+            "Audio: “No name” to “Mono AAC”."
+        );
+    }
+
+    #[test]
+    fn changes_are_counted_in_words() {
+        assert_eq!(changes_label(2, 0), "Rename 2");
+        assert_eq!(changes_label(0, 3), "Remove 3");
+        assert_eq!(changes_label(2, 3), "Rename 2 · Remove 3");
+        let totals = |files, names, streams| Totals {
+            files,
+            names,
+            streams,
+            emptied: 0,
+            unticked: 0,
+        };
+        assert_eq!(
+            plan_note(totals(96, 12, 240)),
+            "12 names to fix and 240 streams to remove in 96 videos."
+        );
+        assert_eq!(plan_note(totals(1, 0, 1)), "1 stream to remove in 1 video.");
+        assert_eq!(plan_note(totals(2, 3, 0)), "3 names to fix in 2 videos.");
+        let some = Totals {
+            unticked: 285,
+            ..totals(15, 0, 420)
+        };
+        assert_eq!(
+            plan_note(some),
+            "420 streams to remove in 15 videos. 285 more not ticked."
+        );
+    }
+
+    fn facts(
+        title: &'static str,
+        year: Option<u16>,
+        counts: Option<[usize; 3]>,
+    ) -> SortFacts<'static> {
+        SortFacts {
+            title,
+            place: title,
+            year,
+            counts: counts.map(|[video, audio, subtitle]| Counts {
+                video,
+                audio,
+                subtitle,
+                other: 0,
+            }),
+            changes: 0,
+        }
+    }
+
+    /// The titles of `films` in the order `sort` puts them.
+    fn sorted(films: &[SortFacts<'static>], sort: Sort, ascending: bool) -> Vec<&'static str> {
+        let mut order: Vec<&SortFacts> = films.iter().collect();
+        order.sort_by(|a, b| compare(a, b, sort, ascending));
+        order.iter().map(|film| film.title).collect()
+    }
+
+    #[test]
+    fn films_sort_by_every_column() {
+        let films = [
+            facts("Lucy", Some(2014), Some([1, 2, 9])),
+            facts("Anjaan", Some(2014), Some([2, 1, 0])),
+            facts("Kill", Some(2023), Some([1, 3, 2])),
+            facts("Clip 10", None, Some([1, 1, 0])),
+            facts("Clip 2", None, Some([1, 1, 0])),
+            facts("Broken", Some(1999), None),
+        ];
+        assert_eq!(
+            sorted(&films, Sort::Name, true),
+            ["Anjaan", "Clip 2", "Clip 10", "Kill", "Lucy", "Broken"]
+        );
+        // A file that could not be read stays last either way.
+        assert_eq!(
+            sorted(&films, Sort::Name, false),
+            ["Lucy", "Kill", "Clip 10", "Clip 2", "Anjaan", "Broken"]
+        );
+        // Within a year by name; films with no year after those with one.
+        assert_eq!(
+            sorted(&films, Sort::Year, true),
+            ["Anjaan", "Lucy", "Kill", "Clip 2", "Clip 10", "Broken"]
+        );
+        assert_eq!(
+            sorted(&films, Sort::Year, false),
+            ["Kill", "Anjaan", "Lucy", "Clip 2", "Clip 10", "Broken"]
+        );
+        assert_eq!(sorted(&films, Sort::Streams, false)[..2], ["Lucy", "Kill"]);
+        assert_eq!(sorted(&films, Sort::Video, false)[0], "Anjaan");
+        assert_eq!(sorted(&films, Sort::Audio, false)[0], "Kill");
+        assert_eq!(
+            sorted(&films, Sort::Subtitles, false)[..2],
+            ["Lucy", "Kill"]
+        );
+        assert!(Sort::Name.ascending_first() && !Sort::Subtitles.ascending_first());
+    }
+
+    #[test]
+    fn columns_share_the_room_they_are_given() {
+        let gaps = size::COLUMN_GAP * 5. + size::COLUMN_GAP_WIDE;
+        for room in [px(620.), px(900.), px(1180.)] {
+            let widths = column_widths(room);
+            let used = widths.iter().fold(gaps, |sum, width| sum + *width);
+            assert!(used <= room, "{used:?} of {room:?}");
+            assert!(widths[0] >= size::CLEANUP_NAME_MIN);
+            // Audio and subtitles have the most to say.
+            assert!(widths[4] > widths[3] && widths[4] == widths[5]);
+        }
+        assert!(Column::Year.numeric() && !Column::Video.numeric());
     }
 }

@@ -10,6 +10,7 @@ use crate::jobs::Jobs;
 use crate::native;
 use crate::platform::{self, Command, MenuPlacement, Side};
 use crate::preview::{Preview, PreviewEvent};
+use crate::reencode::{Reencode as ReencodeSheet, ReencodeEvent};
 use crate::state::Saved;
 use crate::theme::{self, Theme, size, text};
 use crate::ui::{self, Tip as _};
@@ -77,7 +78,7 @@ impl CleanUpState {
         match self {
             CleanUpState::Ready => None,
             CleanUpState::NoVideos => Some("No videos in this folder"),
-            CleanUpState::OnDevice => Some("Stream names can’t be cleaned up on a device"),
+            CleanUpState::OnDevice => Some("Videos can’t be cleaned up on a device"),
             CleanUpState::Unreadable => Some("This folder can’t be read"),
         }
     }
@@ -88,10 +89,24 @@ impl CleanUpState {
             CleanUpState::Ready => None,
             CleanUpState::NoVideos => Some("There are no videos in this folder to clean up."),
             CleanUpState::OnDevice => Some(
-                "Stream names can’t be cleaned up on a device. Copy the files to this computer first.",
+                "Videos can’t be cleaned up on a device. Copy the files to this computer first.",
             ),
             CleanUpState::Unreadable => {
                 Some("This folder can’t be read, so it can’t be cleaned up.")
+            }
+        }
+    }
+
+    /// The same, when the command is Re-encode.
+    fn reencode_notice(self) -> Option<&'static str> {
+        match self {
+            CleanUpState::Ready => None,
+            CleanUpState::NoVideos => Some("There are no videos in this folder to re-encode."),
+            CleanUpState::OnDevice => Some(
+                "Videos can’t be re-encoded on a device. Copy the files to this computer first.",
+            ),
+            CleanUpState::Unreadable => {
+                Some("This folder can’t be read, so nothing in it can be re-encoded.")
             }
         }
     }
@@ -214,8 +229,14 @@ pub struct Workspace {
     browser: Entity<Browser>,
     inspector: Entity<Inspector>,
     search: Entity<InputState>,
-    /// The folder-wide stream name review, while its sheet is open.
+    /// Clean Up, while its sheet is open.
     cleanup: Option<Entity<Cleanup>>,
+    /// The rules Clean Up was last given; saved, and handed to the next.
+    clean_up_options: seer_core::cleanup::Options,
+    /// Re-encode, while its sheet is open.
+    reencode: Option<Entity<ReencodeSheet>>,
+    /// The rules Re-encode was last given; saved, and handed to the next.
+    reencode_options: seer_core::reencode::Options,
     /// Quick Look, while it is open.
     preview: Option<Entity<Preview>>,
     devices: Entity<Devices>,
@@ -473,6 +494,9 @@ impl Workspace {
             inspector,
             search,
             cleanup: None,
+            clean_up_options: saved.clean_up,
+            reencode: None,
+            reencode_options: saved.reencode,
             preview: None,
             devices,
             _volumes: watch_volumes(cx),
@@ -508,7 +532,7 @@ impl Workspace {
 
     /// Whether a modal sheet is open; the window underneath stays put.
     fn modal(&self) -> bool {
-        self.cleanup.is_some() || self.about || self.preview.is_some()
+        self.cleanup.is_some() || self.reencode.is_some() || self.about || self.preview.is_some()
     }
 
     /// Notes where keyboard focus is, to return it there when the sheet or
@@ -841,6 +865,8 @@ impl Workspace {
                 .map_or("name", |(_, name)| name)
                 .into(),
             ascending,
+            clean_up: self.clean_up_options,
+            reencode: self.reencode_options,
             window: frame.map(|b| {
                 [
                     b.origin.x.into(),
@@ -880,9 +906,10 @@ impl Workspace {
         Jobs::global(cx).update(cx, |jobs, cx| jobs.transfer(sources, dest, mode, cx));
     }
 
-    /// Opens the sheet reviewing stream names for everything under this
-    /// folder. Keys go to the sheet until it closes; then back to the list.
-    fn clean_up_names(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens Clean Up for everything under this folder: its videos in one
+    /// table, with what could be tidied in each. Keys go to the sheet until
+    /// it closes; then back to the list.
+    fn open_clean_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
             return;
         }
@@ -894,15 +921,64 @@ impl Workspace {
         let root = self.browser.read(cx).dir().to_owned();
         self.close_places(false, window, cx);
         self.remember_focus(window, cx);
-        let cleanup = cx.new(|cx| Cleanup::new(root, cx));
-        cx.subscribe_in(&cleanup, window, |this, _, _: &CleanupEvent, window, cx| {
-            this.cleanup = None;
-            this.restore_focus(window, cx);
-            cx.notify();
-        })
+        let options = self.clean_up_options;
+        let cleanup = cx.new(|cx| Cleanup::new(root, options, cx));
+        cx.subscribe_in(
+            &cleanup,
+            window,
+            |this, _, event: &CleanupEvent, window, cx| match event {
+                CleanupEvent::Done => {
+                    this.cleanup = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }
+                CleanupEvent::Options(options) => {
+                    this.clean_up_options = *options;
+                    this.schedule_save(window, cx);
+                }
+            },
+        )
         .detach();
         cleanup.read(cx).focus_handle(cx).focus(window, cx);
         self.cleanup = Some(cleanup);
+        cx.notify();
+    }
+
+    /// Opens Re-encode for everything under this folder: its videos in one
+    /// table, with what encoding each again would save. A re-encode that
+    /// is running is shown, whichever folder started it.
+    fn open_reencode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return;
+        }
+        if let Some(notice) = self.clean_up.reencode_notice() {
+            self.browser
+                .update(cx, |browser, cx| browser.say(notice, cx));
+            return;
+        }
+        let root = self.browser.read(cx).dir().to_owned();
+        self.close_places(false, window, cx);
+        self.remember_focus(window, cx);
+        let options = self.reencode_options;
+        let sheet = cx.new(|cx| ReencodeSheet::new(root, options, cx));
+        cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &ReencodeEvent, window, cx| match event {
+                ReencodeEvent::Done => {
+                    this.reencode = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }
+                ReencodeEvent::Options(options) => {
+                    this.reencode_options = *options;
+                    this.schedule_save(window, cx);
+                }
+            },
+        )
+        .detach();
+        sheet.read(cx).focus_handle(cx).focus(window, cx);
+        self.reencode = Some(sheet);
         cx.notify();
     }
 
@@ -1617,17 +1693,17 @@ impl Workspace {
         let clean_up_tip = self
             .clean_up
             .tip()
-            .unwrap_or(platform::label(Command::CleanUpStreamNames));
-        let clean_up = cx.listener(|this, _, window, cx| this.clean_up_names(window, cx));
+            .unwrap_or(platform::label(Command::CleanUp));
+        let clean_up = cx.listener(|this, _, window, cx| this.open_clean_up(window, cx));
         let clean_up = match show_label {
             true => ui::Button::new("clean-up", clean_up_label)
                 .icon(IconName::BrushCleaning)
-                .tip(clean_up_tip, Some(Command::CleanUpStreamNames))
+                .tip(clean_up_tip, Some(Command::CleanUp))
                 .disabled(clean_up_off)
                 .on_click(clean_up)
                 .into_any_element(),
             false => ui::IconButton::new("clean-up", IconName::BrushCleaning, clean_up_tip)
-                .command(Command::CleanUpStreamNames)
+                .command(Command::CleanUp)
                 .disabled(clean_up_off)
                 .on_click(clean_up)
                 .into_any_element(),
@@ -1916,9 +1992,12 @@ impl Render for Workspace {
                     }))
             })
             .when(can.allows(Needs::CleanUp), |this| {
-                this.on_action(cx.listener(|this, _: &CleanUpStreamNames, window, cx| {
-                    this.clean_up_names(window, cx)
-                }))
+                this.on_action(
+                    cx.listener(|this, _: &CleanUp, window, cx| this.open_clean_up(window, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &Reencode, window, cx| this.open_reencode(window, cx)),
+                )
             })
             .when(can.allows(Needs::Items), |this| {
                 this.on_action(cx.listener(|this, _: &Find, window, cx| this.find(window, cx)))
@@ -1998,6 +2077,7 @@ impl Render for Workspace {
             .children(self.places_menu.render())
             // Last, so their scrim covers the whole window, titlebar included.
             .children(self.cleanup.clone())
+            .children(self.reencode.clone())
             .children(about)
             .children(self.preview.clone())
     }
@@ -2159,6 +2239,8 @@ fn watch_volumes(cx: &mut Context<Workspace>) -> Option<(notify::RecommendedWatc
             let found = cx.background_spawn(async { locations() }).await;
             let alive = this.update(cx, |this, cx| {
                 this.locations = found;
+                // A re-encode held for a disk that was away carries on.
+                Jobs::global(cx).update(cx, |jobs, cx| jobs.disk_arrived(cx));
                 cx.notify();
             });
             if alive.is_err() {

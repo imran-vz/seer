@@ -43,10 +43,12 @@ This document outlines the planned features and development milestones for Seer.
 - 🟢 Lossless stream removal (unwanted audio/subtitle tracks)
 - 🟢 Suggestions for duplicate streams
 - 🟢 Folder-wide stream name clean-up
+- 🟢 Folder-wide summary of every video's streams, sortable by name, year and stream counts
+- 🟢 Folder-wide removal of subtitles in other languages and lower-quality copies
 - 🟢 Clean file name suggestions (offline, or with an AI model)
 - ⚪ Lossless container conversion (remuxing)
 - ⚪ File size optimization suggestions
-- ⚪ Bulk stream operations with filters
+- ⚪ Choosing which languages Clean Up keeps (English today)
 
 ### v0.5.0 - Metadata Editing
 
@@ -59,12 +61,20 @@ This document outlines the planned features and development milestones for Seer.
 
 ### v0.6.0 - Re-encoding
 
-- ⚪ FFmpeg-based transcoding
-- ⚪ Preset encoding profiles
-- ⚪ Custom encoding parameters
-- ⚪ Progress tracking with ETA
-- ⚪ Queue management for batch encoding
-- ⚪ Hardware acceleration support (NVENC, VideoToolbox, VAAPI)
+See DESIGN.md, "Re-encode".
+
+- 🟢 Re-encoding a file's video in-process, other streams copied (`seer_core::transcode`)
+- 🟢 Hardware HEVC (VideoToolbox) and software AV1 (SVT-AV1), 10-bit, HDR10 and HLG kept
+- 🟢 Deciding what a file would gain: target size, estimate, and why not (`seer_core::reencode`)
+- 🟢 Re-encode sheet: every video in a folder, sorted and filtered by resolution, audio format and channels
+- 🟢 Shrinking lossless audio to E-AC-3 and folding 7.1 down to 5.1 (`seer_core::audio`)
+- 🟢 Encoding to the startup disk, checking, copying back and swapping in (`seer_core::queue`)
+- 🟢 A queue that survives a quit, a crash or an unplugged disk
+- 🟢 Progress with time left, Pause, Stop After This File, and Carry On after an interruption
+- 🟢 Encoding at low priority, so the Mac stays quick (`seer_core::priority`)
+- ⚪ A 30-second trial encode with before and after stills
+- ⚪ Dolby Vision
+- ⚪ Hardware encoders on other platforms (NVENC, VAAPI)
 
 ### v0.7.0 - Organization
 
@@ -100,7 +110,7 @@ Analysis results are cached in SQLite (`crates/seer-core/src/cache.rs`):
 
 | Dependency | Purpose | Installation |
 |------|---------|--------------|
-| FFmpeg libraries | Media analysis and remuxing, linked in-process | `brew install ffmpeg pkgconf` |
+| FFmpeg libraries | Media analysis, remuxing and re-encoding, linked in-process | `brew install ffmpeg pkgconf` |
 
 ### Platform Support
 

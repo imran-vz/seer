@@ -1044,6 +1044,83 @@ fn segments<T: Copy + PartialEq + 'static>(
 // ---------------------------------------------------------------------------
 // Rows and data
 
+/// The chevron beside a sort: up for ascending, down for descending.
+pub fn sort_arrow(ascending: bool, t: &Theme) -> Icon {
+    let glyph = match ascending {
+        true => IconName::ChevronUp,
+        false => IconName::ChevronDown,
+    };
+    icon(glyph, t.secondary_label).size(size::ICON_SMALL)
+}
+
+/// A table column's title, which sorts by its column when clicked: add the
+/// `on_click`. It fills on hover, past its text by its padding so the text
+/// stays over the cells below. `sorted` is the direction when the table is
+/// sorted by this column (true for ascending): the title then reads in
+/// `label` with the arrow, on its leading side in a `numeric`
+/// (right-aligned) column so the title stays over its values.
+///
+/// With `keyboard` it is a tab stop that Return and Space press, read as a
+/// button that says how it sorts: for a table whose sorts no menu lists.
+pub fn column_title(
+    id: &'static str,
+    label: &'static str,
+    numeric: bool,
+    sorted: Option<bool>,
+    keyboard: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = Theme::of(cx);
+    let arrow = || sorted.map(|ascending| sort_arrow(ascending, t));
+    let group: SharedString = format!("header-{id}").into();
+    let (hover, focus) = (t.fill_hover, t.focus_shadow());
+    let order = match sorted {
+        Some(true) => "Sorted, ascending",
+        Some(false) => "Sorted, descending",
+        None => "Sorts the table",
+    };
+    div()
+        .id(id)
+        .group(group.clone())
+        .flex()
+        .items_center()
+        .h_full()
+        .when(numeric, |this| this.justify_end())
+        .when(keyboard, |this| {
+            this.role(Role::Button)
+                .aria_label(label)
+                .aria_description(order)
+                .rounded(size::RADIUS_INLINE)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.shadow(focus))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(size::GAP_TINY)
+                .min_w_0()
+                .px(size::GAP_SMALL)
+                .mx(-size::GAP_SMALL)
+                .py(size::GAP_TINY)
+                .rounded(size::RADIUS_INLINE)
+                .text_color(if sorted.is_some() {
+                    t.label
+                } else {
+                    t.secondary_label
+                })
+                .when(sorted.is_some(), |this| {
+                    this.font_weight(FontWeight::MEDIUM)
+                })
+                .group_hover(group, move |s| s.bg(hover))
+                .when(numeric, |this| this.children(arrow()))
+                .child(div().min_w_0().truncate().child(label))
+                .when(!numeric, |this| this.children(arrow())),
+        )
+}
+
 /// The label column for an inspector `pane_width` wide: `FIELD_LABEL`, or
 /// `FIELD_LABEL_NARROW` below `INSPECTOR_NARROW`.
 pub fn field_rail(pane_width: Pixels) -> Pixels {
@@ -2101,8 +2178,8 @@ fn paint_kind_glyph(
 /// no footer band; its buttons sit under the status line. Use it for a
 /// result or a question.
 ///
-/// A [`Sheet::fill`] sheet is for looking at something (the preview): it
-/// fills the window less the gutter, up to `SHEET_FILL_MAX` wide, its body
+/// A [`Sheet::fill`] sheet is for looking at something (the preview, the
+/// table of Clean Up): it fills the window less the gutter, up to `SHEET_FILL_MAX` wide, its body
 /// takes the height and scrolls itself, and focus stays on the owner's
 /// handle when it opens, so the owner's keys work at once.
 ///
@@ -2120,8 +2197,8 @@ fn paint_kind_glyph(
 /// Render it as the last child of the window's root element.
 ///
 /// ```ignore
-/// ui::Sheet::new("clean-up", "Clean Up Stream Names")
-///     .status("Checked 7 videos. Every stream name is tidy.")
+/// ui::Sheet::new("clean-up", "Clean Up")
+///     .status("There are no videos in “Notes” or its subfolders.")
 ///     .focus(&self.focus)
 ///     .button(ui::Button::new("done", "Done").primary().on_click(…))
 ///     .on_dismiss(close.clone())
@@ -2133,9 +2210,7 @@ pub struct Sheet {
     title: SharedString,
     status: Option<SharedString>,
     accessory: Option<AnyElement>,
-    accessory_stops: usize,
     body: Option<AnyElement>,
-    bleed: bool,
     fill: bool,
     note: Option<AnyElement>,
     buttons: Vec<AnyElement>,
@@ -2151,9 +2226,7 @@ impl Sheet {
             title: title.into(),
             status: None,
             accessory: None,
-            accessory_stops: 0,
             body: None,
-            bleed: false,
             fill: false,
             note: None,
             buttons: Vec::new(),
@@ -2175,31 +2248,16 @@ impl Sheet {
         self
     }
 
-    /// How many tab stops the accessory holds. The sheet opens with focus
-    /// on the first control after them, so a mode switch in the header does
-    /// not take the opening focus from the body.
-    pub fn accessory_stops(mut self, stops: usize) -> Self {
-        self.accessory_stops = stops;
-        self
-    }
-
-    /// The scrolling content. Padded to the sheet's margins unless
-    /// [`Sheet::bleed`] is set.
+    /// The scrolling content, padded to the sheet's margins. In a
+    /// [`Sheet::fill`] sheet it runs edge to edge and scrolls itself.
     pub fn body(mut self, body: impl IntoElement) -> Self {
         self.body = Some(body.into_any_element());
         self
     }
 
-    /// Lets the body run edge to edge (a list with its own row insets).
-    pub fn bleed(mut self) -> Self {
-        self.bleed = true;
-        self
-    }
-
-    /// Fills the window: see [`Sheet`]. Implies [`Sheet::bleed`].
+    /// Fills the window: see [`Sheet`]. The body runs edge to edge.
     pub fn fill(mut self) -> Self {
         self.fill = true;
-        self.bleed = true;
         self
     }
 
@@ -2261,9 +2319,8 @@ impl RenderOnce for Sheet {
             && (handle.is_focused(window) || !handle.contains_focused(window, cx))
         {
             let handle = handle.clone();
-            let skip = self.accessory_stops;
             window.defer(cx, move |window, cx| {
-                focus_first_control(&handle, skip, window, cx)
+                focus_first_control(&handle, window, cx)
             });
         }
 
@@ -2365,7 +2422,7 @@ impl RenderOnce for Sheet {
                                     this.overflow_y_scroll().pb(size::PANE_PADDING)
                                 })
                                 .when(fill, |this| this.flex().flex_col())
-                                .when(!self.bleed, |this| this.px(margin))
+                                .when(!fill, |this| this.px(margin))
                                 .child(body),
                         )
                     })
@@ -2409,7 +2466,7 @@ impl RenderOnce for Sheet {
 /// sheet is the last thing drawn, so its controls follow everything else in
 /// the tab order; the walk stops at the first stop inside it, or, if a full
 /// cycle finds none, leaves focus on the sheet itself.
-fn focus_first_control(container: &FocusHandle, skip: usize, window: &mut Window, cx: &mut App) {
+fn focus_first_control(container: &FocusHandle, window: &mut Window, cx: &mut App) {
     let settled = |window: &Window, cx: &App| {
         container.contains_focused(window, cx) && !container.is_focused(window)
     };
@@ -2421,17 +2478,6 @@ fn focus_first_control(container: &FocusHandle, skip: usize, window: &mut Window
     loop {
         window.focus_next(cx);
         if settled(window, cx) {
-            // Past the header's accessory, as long as that stays inside.
-            for _ in 0..skip {
-                let before = window.focused(cx);
-                window.focus_next(cx);
-                if !settled(window, cx) {
-                    if let Some(before) = before {
-                        before.focus(window, cx);
-                    }
-                    break;
-                }
-            }
             return;
         }
         let focused = window.focused(cx);

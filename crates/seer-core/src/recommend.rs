@@ -70,7 +70,7 @@ fn audio_rank(stream: &Stream) -> (bool, bool, u32, u64, std::cmp::Reverse<usize
     )
 }
 
-fn is_lossless(stream: &Stream) -> bool {
+pub(crate) fn is_lossless(stream: &Stream) -> bool {
     let profile = stream.profile.as_deref().unwrap_or("");
     match stream.codec.as_str() {
         "truehd" | "mlp" | "flac" | "alac" | "wavpack" | "ape" | "tta" => true,
@@ -162,6 +162,16 @@ pub fn original_language(info: &MediaInfo) -> Option<Original> {
 /// are left alone: we cannot say what they are.
 pub fn other_languages(info: &MediaInfo, keep: &str) -> Vec<usize> {
     info.streams_of(StreamKind::Audio)
+        .filter(|s| language_name(s).is_some_and(|name| name != keep))
+        .map(|s| s.index)
+        .collect()
+}
+
+/// Subtitles in a language other than `keep`. Those that do not say their
+/// language are left alone, as with audio: we cannot say what they are.
+/// Forced and hearing-impaired subtitles in `keep` stay with the rest.
+pub fn other_subtitles(info: &MediaInfo, keep: &str) -> Vec<usize> {
+    info.streams_of(StreamKind::Subtitle)
         .filter(|s| language_name(s).is_some_and(|name| name != keep))
         .map(|s| s.index)
         .collect()
@@ -298,6 +308,27 @@ mod tests {
                 evidence: Evidence::MarkedOriginal
             }
         );
+    }
+
+    #[test]
+    fn keeps_subtitles_in_one_language_and_untagged_ones() {
+        let subtitle = |index, language: Option<&str>| Stream {
+            language: language.map(str::to_owned),
+            ..stream(index, StreamKind::Subtitle, "subrip")
+        };
+        let mut forced = subtitle(2, Some("en"));
+        forced.flags.forced = true;
+        let info = file(vec![
+            video(0, 1920, 1080),
+            subtitle(1, Some("eng")),
+            forced,
+            subtitle(3, Some("fra")),
+            subtitle(4, None),
+            audio(5, "aac", "fra", 2, 128_000),
+        ]);
+        // Audio is not its business, whatever its language.
+        assert_eq!(other_subtitles(&info, "English"), [3]);
+        assert_eq!(other_subtitles(&info, "French"), [1, 2]);
     }
 
     #[test]

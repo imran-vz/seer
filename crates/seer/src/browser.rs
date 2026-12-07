@@ -864,11 +864,8 @@ impl Browser {
                 .item(move_here)
                 .separator()
                 .item(reveal)
-                .item(cmd(
-                    Command::CleanUpStreamNames,
-                    Box::new(CleanUpStreamNames),
-                    clean_up,
-                ))
+                .item(cmd(Command::CleanUp, Box::new(CleanUp), clean_up))
+                .item(cmd(Command::Reencode, Box::new(Reencode), clean_up))
                 .separator()
                 .item(
                     item(
@@ -1338,38 +1335,12 @@ impl Browser {
         let (key, ascending) = self.sort();
         // Every title sorts and fills on hover; the fill reaches past the
         // text by its padding, so the text stays aligned with the cells below.
+        // The View menu lists every sort for the keyboard, so the titles
+        // are not tab stops here.
         let title = |id: &'static str, label: &'static str, numeric: bool, sort: SortKey| {
-            let sorted = sort == key;
-            let arrow = || sorted.then(|| sort_arrow(ascending, &t));
-            let group: SharedString = format!("header-{id}").into();
-            let hover = t.fill_hover;
-            div()
-                .id(id)
-                .group(group.clone())
-                .flex()
-                .items_center()
-                .h_full()
-                .when(numeric, |this| this.justify_end())
+            let sorted = (sort == key).then_some(ascending);
+            ui::column_title(id, label, numeric, sorted, false, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_sort(sort, cx)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(size::GAP_TINY)
-                        .min_w_0()
-                        .px(size::GAP_SMALL)
-                        .mx(-size::GAP_SMALL)
-                        .py(size::GAP_TINY)
-                        .rounded(size::RADIUS_INLINE)
-                        .text_color(if sorted { t.label } else { t.secondary_label })
-                        .when(sorted, |this| this.font_weight(FontWeight::MEDIUM))
-                        .group_hover(group, move |s| s.bg(hover))
-                        // Numeric columns put the arrow on their leading
-                        // side, so the title stays over its values.
-                        .when(numeric, |this| this.children(arrow()))
-                        .child(div().min_w_0().truncate().child(label))
-                        .when(!numeric, |this| this.children(arrow())),
-                )
         };
         let cells: Vec<_> = spaced(&self.visible)
             .map(|(column, gap)| {
@@ -1633,7 +1604,7 @@ impl Browser {
                     .flex_shrink(1.)
                     .min_w_0()
                     .child(div().min_w_0().truncate().child(format!(" · {label}")))
-                    .child(sort_arrow(ascending, &t).flex_none())
+                    .child(ui::sort_arrow(ascending, &t).flex_none())
             });
         div()
             .flex()
@@ -2221,6 +2192,7 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
             let id = job.id;
             let stopping = job.progress.cancelled();
             let detail = job.progress.detail();
+            let (pause, finish) = (jobs.clone(), jobs.clone());
             let jobs = jobs.clone();
             let header = div()
                 .flex()
@@ -2247,8 +2219,57 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                         "Waiting for the rewrite before it · {}",
                         format::count(detail.items, job.kind.noun())
                     ),
-                    false => job_summary(&detail, job.kind),
-                }));
+                    false => match job.time_left() {
+                        Some(left) => format!(
+                            "{} · {} left",
+                            job_summary(&detail, job.kind),
+                            format::about(left.as_secs())
+                        ),
+                        None if job.paused() => {
+                            format!("Paused · {}", job_summary(&detail, job.kind))
+                        }
+                        None => job_summary(&detail, job.kind),
+                    },
+                }))
+                // A re-encode can be held where it is, or told to end
+                // once the file in hand is done.
+                .when(job.pausable(), |this| {
+                    let (paused, finishing) = (job.paused(), job.finishing());
+                    this.child(
+                        div()
+                            .flex()
+                            .gap(size::GAP)
+                            .pt(size::GAP_SMALL)
+                            .child(
+                                ui::Button::new(
+                                    ("pause", id),
+                                    if paused { "Resume" } else { "Pause" },
+                                )
+                                .small()
+                                .disabled(stopping)
+                                .on_click(move |_, _, cx| {
+                                    pause.update(cx, |jobs, cx| jobs.set_paused(id, !paused, cx))
+                                }),
+                            )
+                            .child(
+                                ui::Button::new(
+                                    ("finish", id),
+                                    if finishing {
+                                        "Carry On After This File"
+                                    } else {
+                                        "Stop After This File"
+                                    },
+                                )
+                                .small()
+                                .disabled(stopping)
+                                .on_click(move |_, _, cx| {
+                                    finish.update(cx, |jobs, cx| {
+                                        jobs.set_finishing(id, !finishing, cx)
+                                    })
+                                }),
+                            ),
+                    )
+                });
             blocks.push(job_block(id, header, body, &job.progress, &detail, &t, cx));
         }
         for finished in state.finished().collect::<Vec<_>>().into_iter().rev() {
@@ -2261,12 +2282,31 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
             let id = finished.id;
             let jobs = jobs.clone();
             let popover = popover.clone();
+            // A re-encode that stopped short keeps what is left in its
+            // queue, and can be taken up again from here.
+            let carry_on = (finished.kind == JobKind::Reencode
+                && !matches!(finished.ending, Ending::Done)
+                && state.can_reencode())
+            .then(|| {
+                let jobs = jobs.clone();
+                div().flex_none().child(
+                    ui::Button::new(("carry-on", id), "Carry On")
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            jobs.update(cx, |jobs, cx| {
+                                jobs.dismiss(id, cx);
+                                jobs.carry_on_reencoding(cx);
+                            })
+                        }),
+                )
+            });
             let header = div()
                 .flex()
                 .items_center()
                 .gap(size::GAP_SMALL)
                 .children(glyph.map(|glyph| ui::icon(glyph, mark).flex_none()))
                 .child(title(finished.summary.clone()))
+                .children(carry_on)
                 // A stop or a failure stays until it is put away here. A
                 // success goes from the status bar by itself, but its
                 // receipt stays behind "Last Transfer" until put away too.
@@ -2680,15 +2720,6 @@ fn explain(error: &std::io::Error) -> String {
         std::io::ErrorKind::NotFound => "It may have been moved or deleted.".into(),
         _ => error.to_string(),
     }
-}
-
-/// The chevron beside the sort: up for ascending, down for descending.
-fn sort_arrow(ascending: bool, t: &Theme) -> gpui_kit::component::Icon {
-    let glyph = match ascending {
-        true => IconName::ChevronUp,
-        false => IconName::ChevronDown,
-    };
-    ui::icon(glyph, t.secondary_label).size(size::ICON_SMALL)
 }
 
 /// Small text in `color`, with figures that line up, for the activity

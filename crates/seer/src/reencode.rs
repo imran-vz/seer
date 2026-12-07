@@ -1,0 +1,2023 @@
+//! Re-encode: every video under a folder, at any depth, in one table, with
+//! what encoding it again would save and how long that would take. Shown
+//! in a sheet over the window (`ui::Sheet`).
+//!
+//! Each row is a video: its name and year, its resolution, how its picture
+//! is coded, its bit rate, its audio, its size, the size it would come to,
+//! and how long the encode would take. The rules above the table apply to
+//! every video (the size a picture is kept at, the encoder and its
+//! quality); the filters beside them narrow the table by resolution, audio
+//! format and channels. A video the rules would gain little from starts
+//! unticked, with the reason, and only ticked videos are re-encoded.
+//!
+//! Re-encode hands the ticked videos to the re-encode queue (`jobs`), and
+//! the table then shows the job: each file's progress and how it ended.
+//! Run in Background (or Escape) closes the sheet and leaves the job
+//! running. A sheet opened while a re-encode runs shows that one.
+
+use crate::browser::folder_name;
+use crate::jobs::{Jobs, Kind as JobKind};
+use crate::library::{Library, Probe, probe_one};
+use crate::platform::{self, Command};
+use crate::theme::{self, Theme, size, text};
+use crate::ui::{self, Tip as _};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use seer_core::audio::Rule as AudioRule;
+use seer_core::format;
+use seer_core::fs::natural_cmp;
+use seer_core::job::{Progress, Stage};
+use seer_core::probe::MediaInfo;
+use seer_core::reencode::{self, Options, Plan, Resolution, Skip, Sound};
+use seer_core::titles::{self, Unread};
+use seer_core::transcode::{Encoder, Quality, Recipe};
+use std::cmp::Ordering as Order;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub enum ReencodeEvent {
+    /// The person is finished with the sheet.
+    Done,
+    /// The rules were changed; they are remembered for next time.
+    Options(Options),
+}
+
+#[derive(PartialEq)]
+enum FileState {
+    /// As it was read; it can be ticked and re-encoded.
+    Waiting,
+    /// In the job, behind the file in hand.
+    Queued,
+    /// In hand, this far through, in whole percent.
+    Encoding(u8),
+    /// Swapped in; being read again.
+    Reading,
+    /// Re-encoded, and this many bytes smaller.
+    Saved(u64),
+    /// Left as it was on purpose: it would not have come out smaller.
+    NotSmaller,
+    Failed(SharedString),
+    /// The scan could not read the file.
+    Unreadable,
+    /// Another job has the file in hand.
+    Elsewhere,
+}
+
+/// One video under the folder.
+struct Video {
+    path: PathBuf,
+    /// Where it is below the folder: "2014/Anjaan (2014)/Anjaan (2014).mkv".
+    place: SharedString,
+    title: SharedString,
+    year: Option<u16>,
+    /// `None` when the file could not be read.
+    info: Option<Arc<MediaInfo>>,
+    /// Its size on disk.
+    size: u64,
+    /// What it is sorted and filtered by, read once.
+    facts: Facts,
+    /// What the options in force propose for it.
+    plan: Option<Plan>,
+    state: FileState,
+}
+
+/// What a video is shown, sorted and filtered by.
+#[derive(Default)]
+struct Facts {
+    /// "4K", "1440p".
+    resolution: SharedString,
+    pixels: u64,
+    /// "HEVC 10-bit HDR".
+    video: SharedString,
+    /// Bits a second, the whole file.
+    bit_rate: u64,
+    /// "7.1 DTS-HD MA · 5.1 AC-3".
+    audio: SharedString,
+    sound: Sound,
+    formats: Vec<&'static str>,
+    channels: Vec<u32>,
+}
+
+impl Video {
+    fn new(
+        path: PathBuf,
+        root: &std::path::Path,
+        size: u64,
+        probe: Probe,
+        options: &Options,
+    ) -> Video {
+        let film = seer_core::cleanup::film(&path);
+        let place = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let mut video = Video {
+            path,
+            place: place.into(),
+            title: film.title.into(),
+            year: film.year,
+            info: None,
+            size,
+            facts: Facts::default(),
+            plan: None,
+            state: FileState::Unreadable,
+        };
+        video.read(size, probe, options);
+        video
+    }
+
+    /// Takes in what a probe found: now, or again after a re-encode. The
+    /// state is the caller's to set after a re-encode.
+    fn read(&mut self, size: u64, probe: Probe, options: &Options) {
+        self.size = size;
+        match probe {
+            Probe::Ready(info) => {
+                let picture = info.primary_video();
+                self.facts = Facts {
+                    resolution: picture
+                        .and_then(|video| format::video_size(video.width, video.height))
+                        .unwrap_or_default()
+                        .into(),
+                    pixels: reencode::picture_size(&info),
+                    video: reencode::video_label(&info).unwrap_or_default().into(),
+                    bit_rate: match info.duration > 0. {
+                        true => (size as f64 * 8. / info.duration) as u64,
+                        false => info.bit_rate,
+                    },
+                    audio: reencode::audio_labels(&info).join(" · ").into(),
+                    sound: Sound::of(&info),
+                    formats: reencode::audio_formats(&info)
+                        .into_iter()
+                        .filter_map(known_format)
+                        .collect(),
+                    channels: reencode::channel_counts(&info),
+                };
+                self.plan = Some(reencode::plan(&info, size, options));
+                self.info = Some(info);
+                self.state = FileState::Waiting;
+            }
+            _ => {
+                self.info = None;
+                self.facts = Facts::default();
+                self.plan = None;
+                self.state = FileState::Unreadable;
+            }
+        }
+    }
+
+    /// Whether it can still be ticked and re-encoded.
+    fn open(&self) -> bool {
+        matches!(
+            self.state,
+            FileState::Waiting | FileState::Failed(_) | FileState::NotSmaller
+        )
+    }
+
+    /// What the encoder would be given, when the file may be re-encoded
+    /// at all.
+    fn recipe(&self) -> Option<Recipe> {
+        let plan = self.plan.as_ref()?;
+        match plan.skip {
+            Some(skip) if !skip.can_override() => None,
+            _ => plan.recipe,
+        }
+    }
+}
+
+/// The audio formats the table can be narrowed to, as the engine names
+/// them and as they are shown, lossless first.
+const FORMATS: [(&str, &str); 10] = [
+    ("truehd", "TrueHD"),
+    ("dts-hd", "DTS-HD"),
+    ("flac", "FLAC"),
+    ("pcm", "PCM"),
+    ("dts", "DTS"),
+    ("eac3", "E-AC-3"),
+    ("ac3", "AC-3"),
+    ("aac", "AAC"),
+    ("opus", "Opus"),
+    ("mp3", "MP3"),
+];
+
+/// The engine's name for an audio format, when it is one the filter lists.
+fn known_format(format: &str) -> Option<&'static str> {
+    FORMATS
+        .iter()
+        .find(|(name, _)| *name == format)
+        .map(|(name, _)| *name)
+}
+
+/// The resolutions the table can be narrowed to, largest first: the
+/// fewest pixels a picture of each has. A cropped film counts as the
+/// resolution it is as wide as.
+const RESOLUTIONS: [&str; 4] = ["4K", "1440p", "1080p", "720p"];
+
+/// The channel layouts the table can be narrowed to.
+const LAYOUTS: [(u32, &str); 3] = [(8, "7.1"), (6, "5.1"), (2, "Stereo")];
+
+/// One choice of a filter's control.
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Any,
+    Named(&'static str),
+    Count(u32),
+}
+
+impl Choice {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Choice::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn count(self) -> Option<u32> {
+        match self {
+            Choice::Count(count) => Some(count),
+            _ => None,
+        }
+    }
+}
+
+/// What narrows the table. `None` leaves a column unfiltered.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Filter {
+    resolution: Option<&'static str>,
+    format: Option<&'static str>,
+    channels: Option<u32>,
+}
+
+impl Filter {
+    fn admits(&self, facts: &Facts) -> bool {
+        self.resolution
+            .is_none_or(|resolution| facts.resolution.as_ref() == resolution)
+            && self
+                .format
+                .is_none_or(|format| facts.formats.contains(&format))
+            && self
+                .channels
+                .is_none_or(|channels| facts.channels.contains(&channels))
+    }
+}
+
+/// What Re-encode would do across the folder.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Totals {
+    files: usize,
+    /// Bytes the ticked files are estimated to come out smaller by.
+    saved: u64,
+    /// Seconds their encodes are estimated to take.
+    seconds: u64,
+    /// Ticked files with no estimate, which the two sums leave out.
+    unknown: usize,
+    /// Ticked files with no room in the working folder: written beside
+    /// their originals.
+    beside: usize,
+}
+
+/// The job the sheet is showing, and the file each of its items is.
+struct Run {
+    id: usize,
+    progress: Arc<Progress>,
+    /// The table's file for each of the job's items, where it has one.
+    items: Vec<Option<usize>>,
+    /// The file each item changes, to place videos read after it began.
+    paths: Vec<PathBuf>,
+    /// Items whose end has been taken in.
+    settled: HashSet<usize>,
+    running: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    File(usize),
+    /// A folder or item the scan could not look into.
+    Unread(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Name,
+    Year,
+    Resolution,
+    Video,
+    BitRate,
+    Audio,
+    Size,
+    After,
+    Status,
+}
+
+const COLUMNS: [Column; 9] = [
+    Column::Name,
+    Column::Year,
+    Column::Resolution,
+    Column::Video,
+    Column::BitRate,
+    Column::Audio,
+    Column::Size,
+    Column::After,
+    Column::Status,
+];
+
+impl Column {
+    fn title(self) -> &'static str {
+        match self {
+            Column::Name => "Name",
+            Column::Year => "Year",
+            Column::Resolution => "Resolution",
+            Column::Video => "Video",
+            Column::BitRate => "Bit Rate",
+            Column::Audio => "Audio",
+            Column::Size => "Size",
+            Column::After => "After",
+            Column::Status => "Time",
+        }
+    }
+
+    /// The order a first click gives: names and years from the start,
+    /// everything measured from the most.
+    fn ascending_first(self) -> bool {
+        matches!(self, Column::Name | Column::Year)
+    }
+
+    /// Right-aligned, as a column of numbers is.
+    fn numeric(self) -> bool {
+        matches!(self, Column::Year | Column::BitRate | Column::Size)
+    }
+
+    /// The gap before it: wider before a left-aligned column that follows
+    /// a numeric one.
+    fn gap(self) -> Pixels {
+        match self {
+            Column::Name => px(0.),
+            Column::Resolution | Column::Audio | Column::After => size::COLUMN_GAP_WIDE,
+            _ => size::COLUMN_GAP,
+        }
+    }
+}
+
+/// The width of each column in a table `room` wide: the measured columns
+/// as their tokens say, and what is left shared out to Name (four parts),
+/// Video (two) and Audio (three), Name never under its floor.
+fn column_widths(room: Pixels) -> [Pixels; 9] {
+    let gaps = COLUMNS
+        .iter()
+        .fold(px(0.), |sum, column| sum + column.gap());
+    let fixed = size::CLEANUP_YEAR
+        + size::REENCODE_RESOLUTION
+        + size::REENCODE_MEASURE * 2.
+        + size::REENCODE_AFTER
+        + size::REENCODE_STATUS;
+    let part = ((room - gaps - fixed) / 9.).max(size::CLEANUP_NAME_MIN / 4.);
+    COLUMNS.map(|column| match column {
+        Column::Name => (part * 4.).floor(),
+        Column::Year => size::CLEANUP_YEAR,
+        Column::Resolution => size::REENCODE_RESOLUTION,
+        Column::Video => (part * 2.).floor(),
+        Column::BitRate | Column::Size => size::REENCODE_MEASURE,
+        Column::Audio => (part * 3.).floor(),
+        Column::After => size::REENCODE_AFTER,
+        Column::Status => size::REENCODE_STATUS,
+    })
+}
+
+/// What a video is sorted by.
+struct SortFacts<'a> {
+    title: &'a str,
+    place: &'a str,
+    year: Option<u16>,
+    readable: bool,
+    pixels: u64,
+    video: &'a str,
+    bit_rate: u64,
+    sound: Sound,
+    size: u64,
+    saved: Option<u64>,
+    seconds: Option<u64>,
+}
+
+/// The order of two videos under `sort`. Unreadable files come last, and
+/// videos with no year, no estimate or no time after those with one,
+/// whichever way the sort runs; ties go by name, then by where the file is.
+fn compare(a: &SortFacts, b: &SortFacts, sort: Column, ascending: bool) -> Order {
+    let by_name = || natural_cmp(a.title, b.title).then_with(|| natural_cmp(a.place, b.place));
+    let directed = |order: Order| if ascending { order } else { order.reverse() };
+    if !(a.readable && b.readable) {
+        return b.readable.cmp(&a.readable).then_with(by_name);
+    }
+    // Those with a value in order, then those without.
+    fn known<T: Ord>(a: Option<T>, b: Option<T>, directed: impl Fn(Order) -> Order) -> Order {
+        match (a, b) {
+            (Some(a), Some(b)) => directed(a.cmp(&b)),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        }
+    }
+    let key = match sort {
+        Column::Name => return directed(by_name()),
+        Column::Year => known(a.year, b.year, directed),
+        Column::Resolution => directed(a.pixels.cmp(&b.pixels)),
+        Column::Video => directed(natural_cmp(a.video, b.video)),
+        Column::BitRate => directed(a.bit_rate.cmp(&b.bit_rate)),
+        Column::Audio => directed(a.sound.cmp(&b.sound)),
+        Column::Size => directed(a.size.cmp(&b.size)),
+        Column::After => known(a.saved, b.saved, directed),
+        Column::Status => known(a.seconds, b.seconds, directed),
+    };
+    key.then_with(by_name)
+}
+
+/// Which videos the table lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Show {
+    All,
+    /// Only those worth re-encoding, ticked, under way or done.
+    Worth,
+}
+
+pub struct Reencode {
+    root: PathBuf,
+    options: Options,
+    /// Every video found, in the order found. Indexes never change: ticks
+    /// and a running job refer to them.
+    files: Vec<Video>,
+    unread: Vec<Unread>,
+    /// The files the table lists, in its order.
+    order: Vec<usize>,
+    rows: Vec<Row>,
+    /// Videos ticked or unticked by hand; the rest follow their plan.
+    ticks: HashMap<usize, bool>,
+    /// The video whose tick was last clicked: where a Shift-click's run
+    /// starts.
+    tick_anchor: Option<usize>,
+    sort: (Column, bool),
+    show: Show,
+    filter: Filter,
+    checked: usize,
+    total: Option<usize>,
+    deep: bool,
+    scanning: bool,
+    /// Room in the working folder beyond its reserve, measured with the
+    /// scan. `None` until then.
+    room: Option<u64>,
+    /// Re-encode was pressed, and the job has not appeared yet.
+    asked: bool,
+    run: Option<Run>,
+    cancel: Arc<AtomicBool>,
+    scan: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<ReencodeEvent> for Reencode {}
+
+impl Focusable for Reencode {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Reencode {
+    pub fn new(root: PathBuf, options: Options, cx: &mut Context<Self>) -> Self {
+        let mut this = Reencode {
+            root,
+            options,
+            files: Vec::new(),
+            unread: Vec::new(),
+            order: Vec::new(),
+            rows: Vec::new(),
+            ticks: HashMap::new(),
+            tick_anchor: None,
+            // Where there is most to gain comes first.
+            sort: (Column::After, false),
+            show: Show::All,
+            filter: Filter::default(),
+            checked: 0,
+            total: None,
+            deep: false,
+            scanning: true,
+            room: None,
+            asked: false,
+            run: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scan: None,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+        };
+        // Jobs report several times a second while any runs; the sheet is
+        // drawn again only when something it shows has changed.
+        cx.observe(&Jobs::global(cx), |this, _, cx| {
+            if this.sync(cx) {
+                cx.notify();
+            }
+        })
+        .detach();
+        this.start_scan(cx);
+        this
+    }
+
+    /// Whether the job the sheet shows is running.
+    fn applying(&self) -> bool {
+        self.asked || self.run.as_ref().is_some_and(|run| run.running)
+    }
+
+    /// Whether video `f` can be ticked.
+    fn choosable(&self, f: usize) -> bool {
+        let file = &self.files[f];
+        file.open() && file.recipe().is_some()
+    }
+
+    /// Whether video `f` is ticked: by hand, or else because it is worth
+    /// doing.
+    fn chosen(&self, f: usize) -> bool {
+        self.choosable(f)
+            && self.ticks.get(&f).copied().unwrap_or_else(|| {
+                // What has been tried and left is not tried again unasked.
+                self.files[f].state == FileState::Waiting
+                    && self.files[f].plan.is_some_and(|plan| plan.proposed())
+            })
+    }
+
+    fn all_chosen(&self) -> bool {
+        let mut choosable = self.order.iter().filter(|f| self.choosable(**f)).peekable();
+        choosable.peek().is_some() && choosable.all(|f| self.chosen(*f))
+    }
+
+    /// Ticks every listed video, or unticks them all when they already are.
+    fn choose_all(&mut self, cx: &mut Context<Self>) {
+        if self.applying() {
+            return;
+        }
+        let chosen = !self.all_chosen();
+        for &f in &self.order {
+            self.ticks.insert(f, chosen);
+        }
+        cx.notify();
+    }
+
+    /// Ticks or unticks video `f`. With Shift held (`run`), every video
+    /// listed from the one last clicked to this one is set the same way.
+    fn choose(&mut self, f: usize, on: bool, run: bool, cx: &mut Context<Self>) {
+        let place = |file: usize| self.order.iter().position(|listed| *listed == file);
+        let ends = self
+            .tick_anchor
+            .filter(|_| run)
+            .and_then(place)
+            .zip(place(f));
+        match ends {
+            Some((a, b)) => {
+                for at in a.min(b)..=a.max(b) {
+                    self.ticks.insert(self.order[at], on);
+                }
+            }
+            None => drop(self.ticks.insert(f, on)),
+        }
+        self.tick_anchor = Some(f);
+        cx.notify();
+    }
+
+    /// What Re-encode would do now: the ticked videos, listed or not.
+    fn totals(&self) -> Totals {
+        let mut totals = Totals::default();
+        for f in (0..self.files.len()).filter(|f| self.chosen(*f)) {
+            let file = &self.files[f];
+            totals.files += 1;
+            match file.plan.and_then(|plan| plan.estimate) {
+                Some(estimate) => {
+                    totals.saved += estimate.saved;
+                    totals.seconds += estimate.seconds;
+                }
+                None => totals.unknown += 1,
+            }
+            if self.room.is_some_and(|room| file.size > room) {
+                totals.beside += 1;
+            }
+        }
+        totals
+    }
+
+    /// Brings each file's state up to date with the jobs: the re-encode,
+    /// whoever started it, and any other job that has one of the files.
+    /// A file that has been swapped in is read again. Says whether
+    /// anything changed.
+    fn sync(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        let mut reread = Vec::new();
+        {
+            let jobs = Jobs::global(cx);
+            let jobs = jobs.read(cx);
+            // Take up the re-encode that is running: the one just asked
+            // for, or one that was running when the sheet opened.
+            let current = jobs.reencoding();
+            if let Some(job) =
+                current.filter(|job| self.run.as_ref().is_none_or(|run| run.id != job.id))
+            {
+                let index: HashMap<&std::path::Path, usize> = self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(f, file)| (file.path.as_path(), f))
+                    .collect();
+                self.run = Some(Run {
+                    id: job.id,
+                    progress: job.progress.clone(),
+                    items: job
+                        .files
+                        .iter()
+                        .map(|path| index.get(path.as_path()).copied())
+                        .collect(),
+                    paths: job.files.clone(),
+                    settled: HashSet::new(),
+                    running: true,
+                });
+                self.asked = false;
+                changed = true;
+            }
+            if self.asked && current.is_none() && jobs.can_reencode() {
+                // Nothing came of it: every file was taken, or none could
+                // be queued.
+                self.asked = false;
+                changed = true;
+            }
+            if let Some(run) = &mut self.run {
+                let running = jobs.is_running(run.id);
+                changed |= run.running != running;
+                run.running = running;
+                let items = run.progress.items(0, run.items.len());
+                for (at, (f, item)) in run.items.iter().zip(items).enumerate() {
+                    let Some(f) = *f else { continue };
+                    if run.settled.contains(&at) {
+                        continue;
+                    }
+                    let file = &mut self.files[f];
+                    let (state, settled) = match item.stage {
+                        Stage::Active if running => (
+                            FileState::Encoding(match item.bytes_total {
+                                0 => 0,
+                                total => (item.bytes_done.min(total) * 100 / total) as u8,
+                            }),
+                            false,
+                        ),
+                        Stage::Waiting if running => (FileState::Queued, false),
+                        // Stopped before it was done: as it was.
+                        Stage::Waiting | Stage::Active => (FileState::Waiting, true),
+                        Stage::Skipped => (FileState::NotSmaller, true),
+                        Stage::Done => {
+                            reread.push(f);
+                            (FileState::Reading, true)
+                        }
+                        Stage::Failed(reason) => (FileState::Failed(reason.into()), true),
+                    };
+                    if settled {
+                        run.settled.insert(at);
+                    }
+                    if file.state != state {
+                        file.state = state;
+                        changed = true;
+                    }
+                }
+            }
+            let ours: HashSet<usize> = self
+                .run
+                .iter()
+                .filter(|run| run.running)
+                .flat_map(|run| run.items.iter().flatten().copied())
+                .collect();
+            let taken: HashSet<&std::path::Path> = jobs
+                .running()
+                .iter()
+                .flat_map(|job| job.files.iter().map(PathBuf::as_path))
+                .collect();
+            for (f, file) in self.files.iter_mut().enumerate() {
+                let elsewhere = !ours.contains(&f) && taken.contains(file.path.as_path());
+                if elsewhere && file.open() {
+                    file.state = FileState::Elsewhere;
+                    changed = true;
+                } else if !elsewhere && file.state == FileState::Elsewhere {
+                    file.state = FileState::Reading;
+                    reread.push(f);
+                    changed = true;
+                }
+            }
+        }
+        for f in reread {
+            self.read_again(f, cx);
+        }
+        changed
+    }
+
+    /// Reads file `f` afresh once it has been swapped in or let go of by
+    /// another job, and says what a re-encode saved.
+    fn read_again(&mut self, f: usize, cx: &mut Context<Self>) {
+        let path = self.files[f].path.clone();
+        let before = self.files[f].size;
+        let cache = Library::global(cx).read(cx).cache();
+        cx.spawn(async move |this, cx| {
+            let (size, probe) = cx
+                .background_spawn(async move {
+                    let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                    (size, probe_one(&path, cache.as_deref()))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let options = this.options;
+                let reencoded = this
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.items.contains(&Some(f)));
+                this.ticks.remove(&f);
+                let file = &mut this.files[f];
+                file.read(size, probe, &options);
+                if reencoded && file.info.is_some() && size < before {
+                    file.state = FileState::Saved(before - size);
+                }
+                this.rebuild_rows();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        let (root, cancel) = (self.root.clone(), self.cancel.clone());
+        let cache = Library::global(cx).read(cx).cache();
+        let workplace = Jobs::global(cx).read(cx).workplace().clone();
+        self.scan = Some(cx.spawn(async move |this, cx| {
+            let walk = (root.clone(), cancel.clone());
+            let (found, room) = cx
+                .background_spawn(async move {
+                    std::fs::create_dir_all(&workplace.folder).ok();
+                    let room = seer_core::volume::free(&workplace.folder)
+                        .map_or(0, |free| free.saturating_sub(workplace.reserve));
+                    (titles::video_files(&walk.0, &walk.1), room)
+                })
+                .await;
+            let paths = found.files;
+            if this
+                .update(cx, |this, cx| {
+                    this.room = Some(room);
+                    this.total = Some(paths.len());
+                    this.deep = paths.iter().any(|path| path.parent() != Some(&root))
+                        || found.unread.iter().any(|place| place.path != root);
+                    this.unread = found.unread;
+                    this.rebuild_rows();
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            for batch in paths.chunks(8) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (batch, cache) = (batch.to_vec(), cache.clone());
+                let read = cx
+                    .background_spawn(async move {
+                        batch
+                            .into_iter()
+                            .map(|path| {
+                                let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+                                let probe = probe_one(&path, cache.as_deref());
+                                (path, size, probe)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    this.checked += read.len();
+                    let options = this.options;
+                    for (path, size, probe) in read {
+                        // A video in the re-encode being shown is its item.
+                        if let Some(run) = &mut this.run
+                            && let Some(at) = run.paths.iter().position(|taken| *taken == path)
+                        {
+                            run.items[at] = Some(this.files.len());
+                        }
+                        let video = Video::new(path, &this.root, size, probe, &options);
+                        this.files.push(video);
+                    }
+                    this.sync(cx);
+                    this.resort();
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.scanning = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Whether the table lists file `f` under the filters in force.
+    fn listed(&self, f: usize) -> bool {
+        let file = &self.files[f];
+        if file.info.is_none() {
+            // Nothing to filter an unreadable file by; it is listed with
+            // everything, so it is not lost.
+            return self.show == Show::All && self.filter == Filter::default();
+        }
+        if !self.filter.admits(&file.facts) {
+            return false;
+        }
+        match self.show {
+            Show::All => true,
+            Show::Worth => self.chosen(f) || !matches!(file.state, FileState::Waiting),
+        }
+    }
+
+    /// Works out which files the table lists and in what order, then its
+    /// rows. Called when files arrive and when the sort, a filter or the
+    /// rules change; never for a tick, so a row does not move under the
+    /// pointer.
+    fn resort(&mut self) {
+        let (sort, ascending) = self.sort;
+        let mut order: Vec<usize> = (0..self.files.len()).filter(|f| self.listed(*f)).collect();
+        let facts: HashMap<usize, SortFacts> = order
+            .iter()
+            .map(|&f| {
+                let file = &self.files[f];
+                let estimate = file.plan.and_then(|plan| plan.estimate);
+                let facts = SortFacts {
+                    title: &file.title,
+                    place: &file.place,
+                    year: file.year,
+                    readable: file.info.is_some(),
+                    pixels: file.facts.pixels,
+                    video: &file.facts.video,
+                    bit_rate: file.facts.bit_rate,
+                    sound: file.facts.sound,
+                    size: file.size,
+                    saved: estimate.map(|estimate| estimate.saved),
+                    seconds: estimate.map(|estimate| estimate.seconds),
+                };
+                (f, facts)
+            })
+            .collect();
+        order.sort_by(|a, b| compare(&facts[a], &facts[b], sort, ascending));
+        drop(facts);
+        self.order = order;
+        self.rebuild_rows();
+    }
+
+    fn rebuild_rows(&mut self) {
+        let mut rows: Vec<Row> = self.order.iter().map(|f| Row::File(*f)).collect();
+        if self.show == Show::All && self.filter == Filter::default() {
+            rows.extend((0..self.unread.len()).map(Row::Unread));
+        }
+        self.rows = rows;
+    }
+
+    fn set_sort(&mut self, sort: Column, cx: &mut Context<Self>) {
+        self.sort = match self.sort {
+            (current, ascending) if current == sort => (sort, !ascending),
+            _ => (sort, sort.ascending_first()),
+        };
+        self.resort();
+        cx.notify();
+    }
+
+    fn set_show(&mut self, show: Show, cx: &mut Context<Self>) {
+        self.show = show;
+        self.resort();
+        cx.notify();
+    }
+
+    fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.resort();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Changes the rules: every file is planned anew. Ticks made by hand
+    /// stay. Not while a re-encode runs.
+    fn set_options(&mut self, options: Options, cx: &mut Context<Self>) {
+        if self.applying() || options == self.options {
+            return;
+        }
+        self.options = options;
+        for file in &mut self.files {
+            if let Some(info) = &file.info {
+                file.plan = Some(reencode::plan(info, file.size, &options));
+            }
+        }
+        self.resort();
+        cx.emit(ReencodeEvent::Options(options));
+        cx.notify();
+    }
+
+    fn unreadable(&self) -> usize {
+        self.files.iter().filter(|file| file.info.is_none()).count()
+    }
+
+    /// Hands the ticked videos to the re-encode queue, in the table's
+    /// order, then any the filters hide. The sheet shows the job while it
+    /// is open; closing the sheet leaves it running.
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        // The table is approved whole: not while rows can still arrive.
+        if self.applying() || self.scanning {
+            return;
+        }
+        let listed: HashSet<usize> = self.order.iter().copied().collect();
+        let rest = (0..self.files.len()).filter(|f| !listed.contains(f));
+        let files: Vec<(PathBuf, Recipe)> = self
+            .order
+            .iter()
+            .copied()
+            .chain(rest)
+            .filter(|f| self.chosen(*f))
+            .filter_map(|f| Some((self.files[f].path.clone(), self.files[f].recipe()?)))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let jobs = Jobs::global(cx);
+        if !jobs.read(cx).can_reencode() {
+            return;
+        }
+        self.asked = true;
+        jobs.update(cx, |jobs, cx| jobs.reencode(files, cx));
+        cx.notify();
+    }
+
+    /// Stops the re-encode; the file in hand is left as it was.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            let id = run.id;
+            Jobs::global(cx).update(cx, |jobs, cx| jobs.cancel(id, cx));
+        }
+    }
+
+    /// Pauses the re-encode, or lets it go on.
+    fn pause(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            let id = run.id;
+            Jobs::global(cx).update(cx, |jobs, cx| jobs.set_paused(id, paused, cx));
+        }
+    }
+
+    /// Closes the sheet. A re-encode that is running carries on in the
+    /// background, followed in the status bar.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        cx.emit(ReencodeEvent::Done);
+    }
+
+    /// What Return does in the compact sheet (a scan that found nothing):
+    /// close it. Hours of encoding are never one stray keystroke away.
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        if !self.scanning {
+            self.close(cx);
+        }
+    }
+
+    fn scroll_by(&mut self, rows: isize, cx: &mut Context<Self>) {
+        let last = self.rows.len().saturating_sub(1);
+        let offset = self.scroll.0.borrow().base_handle.offset().y;
+        let top = (-offset / size::ROW).round() as isize;
+        let to = (top + rows).clamp(0, last as isize) as usize;
+        self.scroll.scroll_to_item_strict(to, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn page(&self) -> isize {
+        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        ((height / size::ROW).floor() as isize - 1).max(1)
+    }
+
+    /// Page Up, Page Down, Home and End move the table from anywhere in the
+    /// sheet; the arrows too while no control has the keyboard.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() || self.rows.is_empty() {
+            return;
+        }
+        let on_sheet = self.focus.is_focused(window);
+        let rows = match event.keystroke.key.as_str() {
+            "pagedown" => self.page(),
+            "pageup" => -self.page(),
+            "end" => self.rows.len() as isize,
+            "home" => -(self.rows.len() as isize),
+            "down" if on_sheet => 1,
+            "up" if on_sheet => -1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.scroll_by(rows, cx);
+    }
+
+    /// The line under the sheet's title: what was read and what the
+    /// filters leave of it.
+    fn status(&self) -> String {
+        let folder = folder_name(&self.root);
+        let deep = if self.deep {
+            ", including subfolders"
+        } else {
+            ""
+        };
+        let unreadable = self.unreadable() + self.unread.len();
+        let unread = (unreadable > 0).then(|| format!("{unreadable} couldn’t be read"));
+        let total_size: u64 = self.files.iter().map(|file| file.size).sum();
+        let line = |parts: Vec<Option<String>>| {
+            parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        };
+        match (self.scanning, self.total) {
+            (true, None) => format!("Looking for videos in “{folder}” and its subfolders…"),
+            (true, Some(total)) => line(vec![
+                Some(format!(
+                    "Reading {} of {}{deep}…",
+                    self.checked,
+                    videos(total)
+                )),
+                unread,
+            ]),
+            (false, _) if self.checked == 0 => {
+                format!("There are no videos in “{folder}” or its subfolders.")
+            }
+            (false, _) => line(vec![
+                Some(format!("{} in “{folder}”{deep}", videos(self.checked))),
+                Some(format::size(total_size)),
+                (self.order.len() < self.files.len())
+                    .then(|| format!("{} listed", self.order.len())),
+                unread,
+            ]),
+        }
+    }
+
+    /// The rules and the filters, above the table. Each is one tab stop.
+    fn render_options(&self, cx: &mut Context<Self>) -> Div {
+        let t = Theme::of(cx).clone();
+        let options = self.options;
+        let this = cx.entity().downgrade();
+        let set = {
+            let this = this.clone();
+            move |change: fn(&mut Options, u8)| {
+                let this = this.clone();
+                move |value: u8, _: &mut Window, cx: &mut App| {
+                    this.update(cx, |this, cx| {
+                        let mut options = this.options;
+                        change(&mut options, value);
+                        this.set_options(options, cx);
+                    })
+                    .ok();
+                }
+            }
+        };
+        let group = |label: &'static str, width: Pixels, control: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(size::GAP_SMALL)
+                .child(
+                    div()
+                        .text_size(text::SMALL)
+                        .line_height(text::SMALL_LINE)
+                        .text_color(t.secondary_label)
+                        .child(label),
+                )
+                .child(div().w(width).child(control))
+        };
+        let resolution = ui::segmented(
+            "reencode-resolution",
+            &[(0u8, "Keep"), (1, "1440p"), (2, "1080p")],
+            match options.resolution {
+                Resolution::Keep => 0,
+                Resolution::P1440 => 1,
+                Resolution::P1080 => 2,
+            },
+            set(|options, value| {
+                options.resolution = match value {
+                    0 => Resolution::Keep,
+                    1 => Resolution::P1440,
+                    _ => Resolution::P1080,
+                }
+            }),
+            cx,
+        );
+        let encoder = ui::segmented(
+            "reencode-encoder",
+            &[(0u8, "Fast"), (1, "Smallest")],
+            match options.encoder {
+                Encoder::Fast => 0,
+                Encoder::Smallest => 1,
+            },
+            set(|options, value| {
+                options.encoder = match value {
+                    0 => Encoder::Fast,
+                    _ => Encoder::Smallest,
+                }
+            }),
+            cx,
+        );
+        let quality = ui::segmented(
+            "reencode-quality",
+            &[(0u8, "Smaller"), (1, "Balanced"), (2, "Higher")],
+            match options.quality {
+                Quality::Smaller => 0,
+                Quality::Balanced => 1,
+                Quality::Higher => 2,
+            },
+            set(|options, value| {
+                options.quality = match value {
+                    0 => Quality::Smaller,
+                    1 => Quality::Balanced,
+                    _ => Quality::Higher,
+                }
+            }),
+            cx,
+        );
+
+        let audio = ui::segmented(
+            "reencode-audio",
+            &[
+                (AudioRule::Keep, "Keep"),
+                (AudioRule::ShrinkLossless, "Shrink Lossless"),
+                (AudioRule::FoldSurround, "7.1 to 5.1"),
+            ],
+            options.audio,
+            {
+                let this = this.clone();
+                move |rule, _: &mut Window, cx: &mut App| {
+                    this.update(cx, |this, cx| {
+                        let options = Options {
+                            audio: rule,
+                            ..this.options
+                        };
+                        this.set_options(options, cx);
+                    })
+                    .ok();
+                }
+            },
+            cx,
+        );
+
+        // Each filter lists what the folder holds, after "Any".
+        let filter = self.filter;
+        let narrow = |change: fn(&mut Filter, Choice)| {
+            let this = this.clone();
+            move |choice: Choice, _: &mut Window, cx: &mut App| {
+                this.update(cx, |this, cx| {
+                    let mut filter = this.filter;
+                    change(&mut filter, choice);
+                    this.set_filter(filter, cx);
+                })
+                .ok();
+            }
+        };
+        let held =
+            |holds: &dyn Fn(&Facts) -> bool| self.files.iter().any(|file| holds(&file.facts));
+        let any = std::iter::once((Choice::Any, "Any"));
+        let resolutions: Vec<(Choice, &'static str)> = any
+            .clone()
+            .chain(
+                RESOLUTIONS
+                    .into_iter()
+                    .filter(|name| held(&|facts| facts.resolution.as_ref() == *name))
+                    .map(|name| (Choice::Named(name), name)),
+            )
+            .collect();
+        let formats: Vec<(Choice, &'static str)> = any
+            .clone()
+            .chain(
+                FORMATS
+                    .into_iter()
+                    .filter(|(name, _)| held(&|facts| facts.formats.contains(name)))
+                    .map(|(name, label)| (Choice::Named(name), label)),
+            )
+            .collect();
+        let layouts: Vec<(Choice, &'static str)> = any
+            .chain(
+                LAYOUTS
+                    .into_iter()
+                    .filter(|(count, _)| held(&|facts| facts.channels.contains(count)))
+                    .map(|(count, label)| (Choice::Count(count), label)),
+            )
+            .collect();
+        let width = |choices: usize| size::FILTER_SEGMENT * choices as f32;
+        // A filter with one thing to choose narrows nothing, and is left out.
+        let filters = [
+            (resolutions.len() > 2).then(|| {
+                group(
+                    "Resolution",
+                    width(resolutions.len()),
+                    ui::segmented(
+                        "reencode-filter-resolution",
+                        &resolutions,
+                        filter.resolution.map_or(Choice::Any, Choice::Named),
+                        narrow(|filter, choice| filter.resolution = choice.name()),
+                        cx,
+                    ),
+                )
+            }),
+            (formats.len() > 2).then(|| {
+                group(
+                    "Audio Format",
+                    width(formats.len()),
+                    ui::segmented(
+                        "reencode-filter-audio",
+                        &formats,
+                        filter.format.map_or(Choice::Any, Choice::Named),
+                        narrow(|filter, choice| filter.format = choice.name()),
+                        cx,
+                    ),
+                )
+            }),
+            (layouts.len() > 2).then(|| {
+                group(
+                    "Channels",
+                    width(layouts.len()),
+                    ui::segmented(
+                        "reencode-filter-channels",
+                        &layouts,
+                        filter.channels.map_or(Choice::Any, Choice::Count),
+                        narrow(|filter, choice| filter.channels = choice.count()),
+                        cx,
+                    ),
+                )
+            }),
+        ];
+
+        let show = ui::segmented(
+            "reencode-show",
+            &[(Show::All, "All"), (Show::Worth, "Worth Doing")],
+            self.show,
+            move |show, _, cx| {
+                this.update(cx, |this, cx| this.set_show(show, cx)).ok();
+            },
+            cx,
+        );
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_end()
+            .gap_x(size::GAP_GROUP)
+            .gap_y(size::GAP)
+            .px(size::SHEET_PADDING)
+            .pb(size::PANE_PADDING)
+            .child(group("Resize to", size::MODE_SWITCH_SMALL, resolution))
+            .child(group("Encoder", size::MODE_SWITCH_SMALL, encoder))
+            .child(group("Quality", size::MODE_SWITCH, quality))
+            .child(group("Audio", size::MODE_SWITCH_WIDE, audio))
+            .children(filters.into_iter().flatten())
+            .child(div().flex_1())
+            .child(group("Show", size::MODE_SWITCH_SMALL, show))
+    }
+
+    /// The table's titles. Each sorts by its column, and again to reverse.
+    fn render_header(&self, widths: [Pixels; 9], cx: &mut Context<Self>) -> Div {
+        let t = Theme::of(cx).clone();
+        let (sort, ascending) = self.sort;
+        let weak = cx.entity().downgrade();
+        let choose = ui::Checkbox::new("choose-all", self.all_chosen())
+            .accessible_label("Re-encode every video listed")
+            .disabled(self.applying() || !self.order.iter().any(|f| self.choosable(*f)))
+            .on_toggle(move |_, _, cx| {
+                weak.update(cx, |this, cx| this.choose_all(cx)).ok();
+            });
+        let titles = COLUMNS.iter().zip(widths).map(|(column, width)| {
+            let by = *column;
+            ui::column_title(
+                column.title(),
+                column.title(),
+                column.numeric(),
+                (by == sort).then_some(ascending),
+                true,
+                cx,
+            )
+            .flex_none()
+            .w(width)
+            .ml(column.gap())
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(by, cx)))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(size::HEADER_ROW)
+            .px(size::SHEET_PADDING)
+            .bg(t.surface_raised)
+            .border_y(size::HAIRLINE)
+            .border_color(t.separator)
+            .text_size(text::SMALL)
+            .line_height(text::SMALL_LINE)
+            .child(
+                div()
+                    .id("choose-all-slot")
+                    .flex()
+                    .flex_none()
+                    .w(size::CHECKBOX)
+                    .mr(size::GAP)
+                    .child(choose)
+                    .tip("Tick or untick every video listed", None),
+            )
+            .children(titles)
+    }
+
+    /// What the last column says of file `f`: where it stands in the job,
+    /// how its re-encode ended, why it is left out, or about how long its
+    /// encode would take.
+    fn render_state(&self, f: usize, cx: &App) -> Stateful<Div> {
+        let t = Theme::of(cx);
+        let file = &self.files[f];
+        let cell = div().id(("state", f)).min_w_0().truncate();
+        match &file.state {
+            FileState::Queued => cell.text_color(t.secondary_label).child("Waiting"),
+            FileState::Encoding(percent) => cell
+                .text_color(t.secondary_label)
+                .child(format!("Encoding… {percent}%")),
+            FileState::Reading => cell.text_color(t.secondary_label).child("Reading…"),
+            FileState::Saved(bytes) => cell
+                .text_color(t.green)
+                .child(format!("Saved {}", format::size(*bytes))),
+            FileState::NotSmaller => cell.text_color(t.secondary_label).child("Not smaller").tip(
+                "The new file would not have been smaller, so this one was left as it was.",
+                None,
+            ),
+            FileState::Elsewhere => cell
+                .text_color(t.secondary_label)
+                .child("Being rewritten")
+                .tip(
+                    "Another job is rewriting this file. It’s read again when that is done.",
+                    None,
+                ),
+            FileState::Failed(message) => {
+                // A file kept for later says what it waits for; one that
+                // failed says so, with why behind it.
+                let held =
+                    message.starts_with("Waiting for") || message.starts_with("Not enough room");
+                match held {
+                    true => cell
+                        .text_color(t.orange)
+                        .child(message.clone())
+                        .tip(message.clone(), None),
+                    false => cell
+                        .text_color(t.red)
+                        .child("Not changed")
+                        .tip(message.clone(), None),
+                }
+            }
+            FileState::Unreadable => cell.text_color(t.orange).child("Couldn’t be read").tip(
+                "Seer couldn’t read this file, so nothing is known of it.",
+                None,
+            ),
+            FileState::Waiting => {
+                let Some(plan) = file.plan else { return cell };
+                let chosen = self.chosen(f);
+                match (plan.skip, plan.estimate) {
+                    (Some(skip), _) if !chosen => cell
+                        .text_color(t.secondary_label)
+                        .child(skip.label())
+                        .tip(skip_reason(skip), None),
+                    (_, Some(estimate)) => cell
+                        .when(!chosen, |this| this.text_color(t.secondary_label))
+                        .child(format::about(estimate.seconds)),
+                    (_, None) => cell,
+                }
+            }
+        }
+    }
+
+    /// A video's row.
+    fn render_file(&self, f: usize, widths: [Pixels; 9], cx: &mut Context<Self>) -> AnyElement {
+        let t = Theme::of(cx).clone();
+        let file = &self.files[f];
+        let readable = file.info.is_some();
+        let chosen = self.chosen(f);
+        let cell = |column: Column, content: AnyElement| {
+            let width = widths[COLUMNS.iter().position(|c| *c == column).unwrap_or(0)];
+            div()
+                .flex()
+                .flex_none()
+                .w(width)
+                .ml(column.gap())
+                .min_w_0()
+                .when(column.numeric(), |this| this.justify_end())
+                .child(content)
+        };
+        // Text that may not fit says the whole of itself on hover.
+        let words = |id: &'static str, value: &SharedString, ink: Hsla| {
+            div()
+                .id((id, f))
+                .min_w_0()
+                .truncate()
+                .text_color(ink)
+                .child(value.clone())
+                .when(!value.is_empty(), |this| this.tip(value.clone(), None))
+                .into_any_element()
+        };
+        // How many of its lossless tracks the rules would shrink.
+        let shrunk = match file.open() {
+            true => file.plan.map_or(0, |plan| plan.tracks),
+            false => 0,
+        };
+        let weak = cx.entity().downgrade();
+        let choose = self.choosable(f).then(|| {
+            ui::Checkbox::new(("choose", f), chosen)
+                .accessible_label(format!("Re-encode {}", file.title))
+                .disabled(self.applying())
+                .on_toggle(move |on, window, cx| {
+                    let run = window.modifiers().shift;
+                    weak.update(cx, |this, cx| this.choose(f, on, run, cx)).ok();
+                })
+        });
+        let measured = |value: String| div().child(value).into_any_element();
+        // The size it would come to, then the share of itself it would
+        // lose; what it has come to, once it has been done.
+        let after = match (&file.state, file.plan.and_then(|plan| plan.estimate)) {
+            (FileState::Saved(_), _) | (_, None) => div().into_any_element(),
+            (_, Some(estimate)) => {
+                let ink = if chosen { t.label } else { t.secondary_label };
+                let share = match file.size {
+                    0 => 0,
+                    size => (estimate.saved * 100 / size) as u8,
+                };
+                div()
+                    .id(("after", f))
+                    .flex()
+                    .items_center()
+                    .gap(size::GAP)
+                    .min_w_0()
+                    .text_color(ink)
+                    .child(div().flex_none().child(format::size(estimate.bytes)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.secondary_label)
+                            .child(format!("−{share}%")),
+                    )
+                    .tip(
+                        format!(
+                            "About {}, saving about {}. An estimate.",
+                            format::size(estimate.bytes),
+                            format::size(estimate.saved)
+                        ),
+                        None,
+                    )
+                    .into_any_element()
+            }
+        };
+        let year = file.year.map(|year| year.to_string()).unwrap_or_default();
+        div()
+            .id(("video", f))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .px(size::SHEET_PADDING)
+            .font_features(theme::tabular())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CHECKBOX)
+                    .mr(size::GAP)
+                    .children(choose),
+            )
+            .child(cell(
+                Column::Name,
+                div()
+                    .id(("name", f))
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(file.title.clone())
+                    .tip(file.place.clone(), None)
+                    .into_any_element(),
+            ))
+            .child(cell(
+                Column::Year,
+                div()
+                    .text_color(t.secondary_label)
+                    .child(year)
+                    .into_any_element(),
+            ))
+            .child(cell(
+                Column::Resolution,
+                div()
+                    .child(file.facts.resolution.clone())
+                    .into_any_element(),
+            ))
+            .child(cell(
+                Column::Video,
+                words("picture", &file.facts.video, t.secondary_label),
+            ))
+            .child(cell(
+                Column::BitRate,
+                measured(match readable {
+                    true => format::bitrate(file.facts.bit_rate),
+                    false => String::new(),
+                }),
+            ))
+            .child(cell(
+                Column::Audio,
+                div()
+                    .id(("audio", f))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.secondary_label)
+                    .child(file.facts.audio.clone())
+                    .when(!file.facts.audio.is_empty(), |this| {
+                        this.tip(audio_tip(&file.facts.audio, shrunk), None)
+                    })
+                    .into_any_element(),
+            ))
+            .child(cell(Column::Size, measured(format::size(file.size))))
+            .child(cell(Column::After, after))
+            .child(cell(
+                Column::Status,
+                self.render_state(f, cx)
+                    .text_size(text::SMALL)
+                    .into_any_element(),
+            ))
+            .into_any_element()
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let widths = column_widths(table_room(window));
+        range
+            .map(|r| match self.rows[r] {
+                Row::File(f) => self.render_file(f, widths, cx),
+                Row::Unread(u) => self.render_unread(u, cx),
+            })
+            .collect()
+    }
+
+    /// A folder or item the scan could not look into.
+    fn render_unread(&self, u: usize, cx: &App) -> AnyElement {
+        let t = Theme::of(cx);
+        let place = &self.unread[u];
+        let (glyph, why) = match place.folder {
+            true => (
+                ui::Glyph::Folder,
+                "Seer couldn’t open this folder, so the videos in it weren’t read.",
+            ),
+            false => (
+                ui::Glyph::Other,
+                "Seer couldn’t tell what this item is, so it wasn’t read.",
+            ),
+        };
+        let name = match place.path == self.root {
+            true => folder_name(&self.root),
+            false => place
+                .path
+                .strip_prefix(&self.root)
+                .unwrap_or(&place.path)
+                .display()
+                .to_string(),
+        };
+        div()
+            .id(("unread", u))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .px(size::SHEET_PADDING)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(size::CHECKBOX)
+                    .mr(size::GAP)
+                    .child(ui::kind_glyph(glyph, None, cx)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .id(("unread-state", u))
+                    .flex_none()
+                    .text_size(text::SMALL)
+                    .text_color(t.orange)
+                    .child("Couldn’t be read")
+                    .tip(why, None),
+            )
+            .into_any_element()
+    }
+}
+
+/// The room the table's columns share in the sheet: the sheet's width less
+/// its margins and the tick that leads each row.
+fn table_room(window: &Window) -> Pixels {
+    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+    sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2. - size::CHECKBOX - size::GAP
+}
+
+/// A video's audio in full, and what a re-encode would do to it: "5.1
+/// DTS-HD MA · Stereo AC-3. The lossless track becomes E-AC-3."
+fn audio_tip(audio: &str, shrunk: u32) -> String {
+    match shrunk {
+        0 => audio.to_owned(),
+        1 => format!("{audio}. The lossless track becomes E-AC-3."),
+        n => format!("{audio}. {n} lossless tracks become E-AC-3."),
+    }
+}
+
+/// Why a video starts unticked, in a sentence, for its tooltip.
+fn skip_reason(skip: Skip) -> &'static str {
+    match skip {
+        Skip::NoVideo => "There is no picture in this file to re-encode.",
+        Skip::DolbyVision => {
+            "Its picture depends on Dolby Vision metadata that a re-encode would lose, so it is left alone."
+        }
+        Skip::Unknown => {
+            "Its bit rate isn’t known, so there is no telling what a re-encode would save. Tick it to try."
+        }
+        Skip::AlreadySmall => {
+            "A re-encode would save less than a quarter of it, at some cost in quality. Tick it to re-encode it anyway."
+        }
+    }
+}
+
+/// What Re-encode will do, for the footer: "Saves about 210.00 GB · about 18
+/// hours." Both are estimates and are said to be.
+fn plan_note(totals: Totals) -> String {
+    let known = totals.files - totals.unknown;
+    let mut note = match known {
+        0 => "No estimate for these.".to_owned(),
+        _ => format!(
+            "Saves about {} · {}.",
+            format::size(totals.saved),
+            format::about(totals.seconds)
+        ),
+    };
+    if totals.unknown > 0 && known > 0 {
+        note = format!("{note} {} more with no estimate.", totals.unknown);
+    }
+    if totals.beside > 0 {
+        let which = match (totals.beside, totals.files) {
+            (1, 1) => "It is".to_owned(),
+            (all, files) if all == files => "They are".to_owned(),
+            (1, _) => "1 is".to_owned(),
+            (n, _) => format!("{n} are"),
+        };
+        note = format!(
+            "{note} {which} encoded beside the original: the startup disk hasn’t the room."
+        );
+    }
+    note
+}
+
+fn videos(n: usize) -> String {
+    format::count(n, "video")
+}
+
+impl Render for Reencode {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::of(cx).clone();
+        let this = cx.entity().downgrade();
+        let (dismiss, confirm) = (this.clone(), this.clone());
+        // A control that had the keyboard may have scrolled out of the
+        // table: the sheet takes the keyboard back, so its keys still work.
+        if !self.focus.contains_focused(window, cx) {
+            let focus = self.focus.clone();
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
+
+        let mut sheet = ui::Sheet::new(
+            "re-encode",
+            platform::label(Command::Reencode).trim_end_matches('…'),
+        )
+        .status(self.status())
+        .focus(&self.focus)
+        .on_dismiss(move |_, cx| {
+            dismiss.update(cx, |this, cx| this.close(cx)).ok();
+        })
+        .on_confirm(move |_, cx| {
+            confirm.update(cx, |this, cx| this.confirm(cx)).ok();
+        });
+
+        let close = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            ui::Button::new(id, label).on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+        };
+        let fraction = match self.total {
+            Some(total) if total > 0 => self.checked as f32 / total as f32,
+            _ => 0.,
+        };
+
+        if self.files.is_empty() && self.unread.is_empty() {
+            return match self.scanning {
+                true => sheet.note(ui::progress_bar(fraction, cx)).button(close(
+                    "cancel-reencode",
+                    "Cancel",
+                    cx,
+                )),
+                false => sheet.button(close("close-reencode", "Done", cx).primary()),
+            }
+            .into_any_element();
+        }
+
+        let widths = column_widths(table_room(window));
+        let table = match self.rows.is_empty() {
+            true => div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(t.secondary_label)
+                .child(match (self.scanning, self.filter == Filter::default()) {
+                    (true, _) => "Nothing to list yet.",
+                    (false, true) => {
+                        "Nothing here is worth re-encoding with these rules. Show All lists every video."
+                    }
+                    (false, false) => "No video matches these filters.",
+                })
+                .into_any_element(),
+            false => uniform_list(
+                "reencode-rows",
+                self.rows.len(),
+                cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
+            )
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element(),
+        };
+        sheet = sheet.fill().body(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .text_size(text::BODY)
+                .line_height(text::BODY_LINE)
+                .child(self.render_options(cx))
+                .child(self.render_header(widths, cx))
+                .child(
+                    div().relative().flex_1().min_h_0().child(table).child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
+                    ),
+                ),
+        );
+
+        let totals = self.totals();
+        let label = match totals.files {
+            0 => "Re-encode".to_owned(),
+            n => format!("Re-encode {}", format::count(n, "Video")),
+        };
+        let running = self.run.as_ref().filter(|run| run.running);
+        let sheet = if let Some(run) = running {
+            // While it runs: which file it is on and about how long is
+            // left, and the ways to hold, stop or leave it.
+            let detail = run.progress.detail();
+            let stopping = run.progress.cancelled();
+            let total = detail.items;
+            let at = detail.active.unwrap_or(detail.files_done as usize) + 1;
+            let (paused, left) = {
+                let jobs = Jobs::global(cx);
+                let jobs = jobs.read(cx);
+                let job = jobs.reencoding().filter(|job| job.id == run.id);
+                (
+                    job.is_some_and(|job| job.paused()),
+                    job.and_then(|job| job.time_left()),
+                )
+            };
+            let left = left
+                .map(|left| format!(" · {} left", format::about(left.as_secs())))
+                .unwrap_or_default();
+            let note = match (stopping, paused) {
+                (true, _) => "Stopping… The file in hand is left as it was.".to_owned(),
+                (false, true) => format!(
+                    "Paused at file {} of {total}. The computer may sleep.",
+                    at.min(total)
+                ),
+                (false, false) => format!(
+                    "Encoding file {} of {total}{left}. It carries on if you close this.",
+                    at.min(total)
+                ),
+            };
+            sheet
+                .note(div().font_features(theme::tabular()).child(note))
+                .button(
+                    ui::Button::new("pause-reencode", if paused { "Resume" } else { "Pause" })
+                        .disabled(stopping)
+                        .on_click(cx.listener(move |this, _, _, cx| this.pause(!paused, cx))),
+                )
+                .button(
+                    ui::Button::new("stop-reencode", JobKind::Reencode.stop_label())
+                        .disabled(stopping)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+                .button(
+                    ui::Button::new("background-reencode", "Run in Background")
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                )
+        } else if self.scanning || self.asked {
+            sheet
+                .note(match self.asked {
+                    true => div().child("Starting…").into_any_element(),
+                    false => ui::progress_bar(fraction, cx).into_any_element(),
+                })
+                .button(close("cancel-reencode", "Cancel", cx))
+                .button(
+                    ui::Button::new("apply-reencode", label)
+                        .primary()
+                        .disabled(true),
+                )
+        } else if totals.files == 0 {
+            let (done, saved) =
+                self.files
+                    .iter()
+                    .fold((0, 0), |(done, saved), file| match file.state {
+                        FileState::Saved(bytes) => (done + 1, saved + bytes),
+                        _ => (done, saved),
+                    });
+            let trash = platform::trash();
+            let note = match done {
+                0 => "No video is ticked. Tick the ones to re-encode.".to_owned(),
+                n => format!(
+                    "Re-encoded {}, saving {}. The originals are in the {trash}; the space comes back when it is emptied.",
+                    videos(n),
+                    format::size(saved)
+                ),
+            };
+            sheet
+                .note(note)
+                .button(close("close-reencode", "Done", cx).primary())
+        } else {
+            let trash = platform::trash();
+            let originals = match totals.files {
+                1 => format!("The original goes to the {trash}."),
+                _ => format!("Originals go to the {trash}."),
+            };
+            let busy = !Jobs::global(cx).read(cx).can_reencode();
+            sheet
+                .note(match busy {
+                    true => "A re-encode is already running. These can be started when it ends."
+                        .to_owned(),
+                    false => format!("{} {originals}", plan_note(totals)),
+                })
+                .button(close("close-reencode", "Cancel", cx))
+                .button(
+                    ui::Button::new("apply-reencode", label)
+                        .primary()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+                )
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .on_key_down(cx.listener(Self::key_down))
+            .child(sheet)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
+    use super::{
+        COLUMNS, Column, Facts, Filter, SortFacts, Totals, audio_tip, column_widths, compare,
+        known_format, plan_note,
+    };
+    use gpui_kit::px;
+    use seer_core::reencode::Sound;
+    use std::cmp::Ordering as Order;
+
+    fn facts<'a>(title: &'a str) -> SortFacts<'a> {
+        SortFacts {
+            title,
+            place: title,
+            year: None,
+            readable: true,
+            pixels: 0,
+            video: "",
+            bit_rate: 0,
+            sound: Sound::default(),
+            size: 0,
+            saved: None,
+            seconds: None,
+        }
+    }
+
+    #[test]
+    fn videos_sort_by_resolution_audio_and_saving() {
+        let uhd = SortFacts {
+            pixels: 3840 * 2160,
+            saved: Some(17),
+            sound: Sound {
+                lossless: true,
+                channels: 8,
+                bit_rate: 4_000_000,
+            },
+            ..facts("B")
+        };
+        let hd = SortFacts {
+            pixels: 1920 * 1080,
+            sound: Sound {
+                lossless: false,
+                channels: 6,
+                bit_rate: 640_000,
+            },
+            ..facts("A")
+        };
+        // Largest first is what a first click gives.
+        assert_eq!(compare(&uhd, &hd, Column::Resolution, false), Order::Less);
+        assert_eq!(compare(&uhd, &hd, Column::Audio, false), Order::Less);
+        assert_eq!(compare(&uhd, &hd, Column::Name, true), Order::Greater);
+        // A video with no estimate comes after one with, either way round.
+        assert_eq!(compare(&uhd, &hd, Column::After, false), Order::Less);
+        assert_eq!(compare(&uhd, &hd, Column::After, true), Order::Less);
+        // An unreadable file comes last whatever the sort.
+        let unread = SortFacts {
+            readable: false,
+            ..facts("0")
+        };
+        assert_eq!(compare(&unread, &hd, Column::Name, true), Order::Greater);
+        assert_eq!(compare(&unread, &hd, Column::Name, false), Order::Greater);
+    }
+
+    #[test]
+    fn filters_narrow_by_resolution_format_and_channels() {
+        let film = Facts {
+            resolution: "4K".into(),
+            formats: vec!["dts-hd", "ac3"],
+            channels: vec![8, 6],
+            ..Facts::default()
+        };
+        assert!(Filter::default().admits(&film));
+        let narrowed = |resolution, format, channels| Filter {
+            resolution,
+            format,
+            channels,
+        };
+        assert!(narrowed(Some("4K"), Some("dts-hd"), Some(8)).admits(&film));
+        assert!(narrowed(None, Some("ac3"), Some(6)).admits(&film));
+        assert!(!narrowed(Some("1080p"), None, None).admits(&film));
+        assert!(!narrowed(None, Some("flac"), None).admits(&film));
+        assert!(!narrowed(None, None, Some(2)).admits(&film));
+        assert_eq!(known_format("dts-hd"), Some("dts-hd"));
+        assert_eq!(known_format("wmav2"), None);
+    }
+
+    #[test]
+    fn the_footer_says_what_is_estimated_and_where_it_is_encoded() {
+        let totals = Totals {
+            files: 15,
+            saved: 210_000_000_000,
+            seconds: 18 * 3600,
+            unknown: 0,
+            beside: 0,
+        };
+        assert_eq!(plan_note(totals), "Saves about 210.00 GB · about 18 hours.");
+        let some_unknown = Totals {
+            unknown: 2,
+            ..totals
+        };
+        assert!(plan_note(some_unknown).ends_with("2 more with no estimate."));
+        let none_known = Totals {
+            files: 2,
+            unknown: 2,
+            ..Totals::default()
+        };
+        assert_eq!(plan_note(none_known), "No estimate for these.");
+        assert_eq!(audio_tip("5.1 AC-3", 0), "5.1 AC-3");
+        assert_eq!(
+            audio_tip("5.1 TrueHD", 1),
+            "5.1 TrueHD. The lossless track becomes E-AC-3."
+        );
+        let beside = Totals {
+            beside: 1,
+            ..totals
+        };
+        assert!(plan_note(beside).contains("1 is encoded beside the original"));
+    }
+
+    #[test]
+    fn columns_share_the_room_and_keep_the_name_readable() {
+        let widths = column_widths(px(1100.));
+        let gaps = COLUMNS
+            .iter()
+            .fold(px(0.), |sum, column| sum + column.gap());
+        let total = widths.iter().fold(px(0.), |sum, width| sum + *width) + gaps;
+        assert!(total <= px(1100.), "{total:?}");
+        assert!(widths[0] > widths[3], "the name gets the most");
+        // Too narrow for everything: the name keeps its floor.
+        let narrow = column_widths(px(300.));
+        assert!(narrow[0] >= super::size::CLEANUP_NAME_MIN);
+    }
+}

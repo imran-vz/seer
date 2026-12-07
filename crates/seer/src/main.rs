@@ -13,6 +13,7 @@ mod pictures;
 mod platform;
 mod player;
 mod preview;
+mod reencode;
 mod state;
 mod theme;
 mod ui;
@@ -124,6 +125,8 @@ fn main() {
                 native::hide_window_buttons();
             }
             cx.activate(true);
+            // Re-encodes a quit or a crash cut short are offered again.
+            jobs::offer_to_carry_on(cx);
         });
 }
 
@@ -158,7 +161,8 @@ fn bind_keys(cx: &mut App) {
     bind!(C::Reveal, RevealInFinder, None);
     bind!(C::AnalyzeBitrate, AnalyzeBitrate, None);
     bind!(C::Find, Find, None);
-    bind!(C::CleanUpStreamNames, CleanUpStreamNames, None);
+    bind!(C::CleanUp, CleanUp, None);
+    bind!(C::Reencode, Reencode, None);
     bind!(C::ShowActivity, ShowActivity, None);
     bind!(C::ContextMenu, ShowContextMenu, None);
     bind!(C::Copy, Copy, list);

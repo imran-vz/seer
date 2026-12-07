@@ -264,7 +264,8 @@ pub enum Command {
     NewFolder,
     Rename,
     Reveal,
-    CleanUpStreamNames,
+    CleanUp,
+    Reencode,
     MoveToTrash,
     Copy,
     Paste,
@@ -323,7 +324,8 @@ pub fn label(command: Command) -> &'static str {
             Os::Windows => "Show in File Explorer",
             Os::Linux => "Show in Files",
         },
-        CleanUpStreamNames => "Clean Up Stream Names…",
+        CleanUp => "Clean Up…",
+        Reencode => "Re-encode…",
         MoveToTrash => match os {
             Os::Windows => "Delete",
             _ => "Move to Trash",
@@ -364,6 +366,15 @@ pub fn file_manager() -> &'static str {
         Os::Windows => "File Explorer",
         Os::Linux => "Files",
     }
+}
+
+/// Held while a long job runs, so the computer stays awake for it.
+pub type Awake = crate::native::Awake;
+
+/// Keeps the computer awake for a long job, until what it returns is let
+/// go. `None` where the OS has no way to ask.
+pub fn keep_awake(reason: &str) -> Option<Awake> {
+    Some(crate::native::keep_awake(reason))
 }
 
 /// The app the system opens `path` with ("Preview", "IINA"), for an "Open
@@ -435,7 +446,8 @@ pub fn keys(command: Command, os: Os) -> &'static [&'static str] {
         NewFolder => pick(mac, &["shift-cmd-n"], &["ctrl-shift-n"]),
         Rename => pick(mac, &["enter"], &["f2"]),
         Reveal => pick(mac, &["cmd-r"], &[]),
-        CleanUpStreamNames => pick(mac, &["shift-cmd-k"], &["ctrl-shift-k"]),
+        CleanUp => pick(mac, &["shift-cmd-k"], &["ctrl-shift-k"]),
+        Reencode => pick(mac, &["shift-cmd-e"], &["ctrl-shift-e"]),
         MoveToTrash => pick(mac, &["cmd-backspace"], &["delete"]),
         Copy => pick(mac, &["cmd-c"], &["ctrl-c"]),
         Paste => pick(mac, &["cmd-v"], &["ctrl-v"]),

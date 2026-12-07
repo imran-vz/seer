@@ -126,10 +126,27 @@ pub mod size {
     /// Tallest the list of a transfer's items gets before it scrolls.
     pub const TRANSFER_LIST: Pixels = px(240.);
 
-    /// Clean Up: the stream identity ("Audio 2 · AAC · Tamil") and the mode
-    /// switch in the header.
-    pub const ISSUE_LABEL: Pixels = px(108.);
+    /// Clean Up's options: a switch of three choices, and one of two; and
+    /// one of three whose choices run to two words (Re-encode's Audio).
     pub const MODE_SWITCH: Pixels = px(232.);
+    pub const MODE_SWITCH_SMALL: Pixels = px(176.);
+    pub const MODE_SWITCH_WIDE: Pixels = px(296.);
+    /// Clean Up's table: the columns that hold a number or a state (Year,
+    /// Streams, Changes), the narrowest the film's name gets, and the room
+    /// each mark of a stream's row takes ("Rename", "Remove").
+    pub const CLEANUP_YEAR: Pixels = px(40.);
+    pub const CLEANUP_STREAMS: Pixels = px(56.);
+    pub const CLEANUP_CHANGES: Pixels = px(132.);
+    pub const CLEANUP_NAME_MIN: Pixels = px(96.);
+    pub const CLEANUP_MARK: Pixels = px(80.);
+    /// Re-encode's table: Resolution, the two measures (Bit Rate, Size),
+    /// After (a size and the share saved) and the last column (a time or
+    /// a state); and the room each choice of a filter takes.
+    pub const REENCODE_RESOLUTION: Pixels = px(72.);
+    pub const REENCODE_MEASURE: Pixels = px(76.);
+    pub const REENCODE_AFTER: Pixels = px(116.);
+    pub const REENCODE_STATUS: Pixels = px(132.);
+    pub const FILTER_SEGMENT: Pixels = px(56.);
 
     /// The bitrate chart: plot height, series stroke, average line's dash.
     pub const CHART_HEIGHT: Pixels = px(168.);

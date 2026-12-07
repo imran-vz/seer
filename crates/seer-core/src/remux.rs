@@ -88,27 +88,10 @@ fn copy(
         if remove.contains(&stream.index()) {
             continue;
         }
-        // SAFETY: both contexts are open and outlive these pointers; the new
-        // stream is owned by `target`.
-        unsafe {
-            let from = stream.as_ptr();
-            let to = ffi::avformat_new_stream(target.as_mut_ptr(), std::ptr::null());
-            if to.is_null() {
-                bail!("could not add a stream to the output");
-            }
-            if ffi::avcodec_parameters_copy((*to).codecpar, (*from).codecpar) < 0 {
-                bail!("could not copy stream {} parameters", stream.index());
-            }
-            // Let the muxer pick the tag that suits the output container.
-            (*(*to).codecpar).codec_tag = 0;
-            (*to).time_base = (*from).time_base;
-            (*to).avg_frame_rate = (*from).avg_frame_rate;
-            (*to).sample_aspect_ratio = (*from).sample_aspect_ratio;
-            (*to).disposition = (*from).disposition;
-            ffi::av_dict_copy(&mut (*to).metadata, (*from).metadata, 0);
-            if let Some(title) = edits.titles.get(&stream.index()) {
-                set_title(&mut (*to).metadata, title.as_deref())?;
-            }
+        let to = clone_stream(&mut target, &stream)?;
+        if let Some(title) = edits.titles.get(&stream.index()) {
+            // SAFETY: `to` is a stream of `target`, which is open.
+            unsafe { set_title(&mut (*to).metadata, title.as_deref())? };
         }
         mapping[stream.index()] = Some(kept);
         kept += 1;
@@ -120,44 +103,21 @@ fn copy(
         bail!("none of the chosen streams exist in this file");
     }
 
-    // SAFETY: as above.
-    unsafe {
-        ffi::av_dict_copy(
-            &mut (*target.as_mut_ptr()).metadata,
-            (*source.as_ptr()).metadata,
-            0,
-        );
-        if let Some(title) = &edits.container_title {
-            set_title(&mut (*target.as_mut_ptr()).metadata, title.as_deref())?;
-        }
-    }
-    let chapters: Vec<_> = source
-        .chapters()
-        .map(|c| {
-            let title = c.metadata().get("title").unwrap_or("").to_owned();
-            (c.id(), c.time_base(), c.start(), c.end(), title)
-        })
-        .collect();
-    for (id, time_base, start, end, title) in chapters {
-        target.add_chapter(id, time_base, start, end, &title)?;
+    carry_over(&source, &mut target)?;
+    if let Some(title) = &edits.container_title {
+        // SAFETY: `target` is open and owns its metadata.
+        unsafe { set_title(&mut (*target.as_mut_ptr()).metadata, title.as_deref())? };
     }
 
     target
         .write_header()
         .context("could not write the output header")?;
-    // The muxer may have changed time bases while writing the header.
-    let time_bases: Vec<_> = target.streams().map(|s| s.time_base()).collect();
-    // Whether this container lets two packets of a stream share a decode
-    // time (Matroska does; MP4 doesn't).
-    // SAFETY: `target` is open and its output format outlives it.
-    let shared_dts = unsafe { (*(*target.as_ptr()).oformat).flags } & ffi::AVFMT_TS_NONSTRICT != 0;
-    // The last decode time written to each output stream.
-    let mut last_dts: Vec<Option<i64>> = vec![None; kept];
+    let mut passage = Passage::new(&target);
 
     let mut count = 0u64;
     let mut last_report = -1.0f32;
     for item in source.packets() {
-        let (stream, mut packet) = item.context("could not read a packet")?;
+        let (stream, packet) = item.context("could not read a packet")?;
         let Some(index) = mapping.get(stream.index()).copied().flatten() else {
             continue;
         };
@@ -177,24 +137,125 @@ fn copy(
             }
         }
 
-        packet.rescale_ts(from, time_bases[index]);
-        let (pts, dts) = settle(packet.pts(), packet.dts(), last_dts[index], shared_dts);
-        packet.set_pts(pts);
-        packet.set_dts(dts);
-        if dts.is_some() {
-            last_dts[index] = dts;
-        }
-        packet.set_position(-1);
-        packet.set_stream(index);
-        packet
-            .write_interleaved(&mut target)
-            .context("could not write a packet")?;
+        passage.write(packet, from, index, &mut target)?;
     }
     target
         .write_trailer()
         .context("could not finish the output")?;
     progress(1.0);
     Ok(())
+}
+
+/// Adds to `target` a stream that will carry `stream`'s packets as they
+/// are: its parameters, timing, tags and dispositions.
+pub(crate) fn clone_stream(
+    target: &mut ff::format::context::Output,
+    stream: &ff::Stream,
+) -> Result<*mut ffi::AVStream> {
+    // SAFETY: both contexts are open and outlive these pointers; the new
+    // stream is owned by `target`.
+    unsafe {
+        let from = stream.as_ptr();
+        let to = ffi::avformat_new_stream(target.as_mut_ptr(), std::ptr::null());
+        if to.is_null() {
+            bail!("could not add a stream to the output");
+        }
+        if ffi::avcodec_parameters_copy((*to).codecpar, (*from).codecpar) < 0 {
+            bail!("could not copy stream {} parameters", stream.index());
+        }
+        // Let the muxer pick the tag that suits the output container.
+        (*(*to).codecpar).codec_tag = 0;
+        (*to).time_base = (*from).time_base;
+        (*to).avg_frame_rate = (*from).avg_frame_rate;
+        (*to).sample_aspect_ratio = (*from).sample_aspect_ratio;
+        (*to).disposition = (*from).disposition;
+        ffi::av_dict_copy(&mut (*to).metadata, (*from).metadata, 0);
+        Ok(to)
+    }
+}
+
+/// Gives `target` the tags and chapters of `source`.
+pub(crate) fn carry_over(
+    source: &ff::format::context::Input,
+    target: &mut ff::format::context::Output,
+) -> Result<()> {
+    // SAFETY: both contexts are open; the dictionary is copied, not shared.
+    unsafe {
+        ffi::av_dict_copy(
+            &mut (*target.as_mut_ptr()).metadata,
+            (*source.as_ptr()).metadata,
+            0,
+        );
+    }
+    let chapters: Vec<_> = source
+        .chapters()
+        .map(|c| {
+            let title = c.metadata().get("title").unwrap_or("").to_owned();
+            (c.id(), c.time_base(), c.start(), c.end(), title)
+        })
+        .collect();
+    for (id, time_base, start, end, title) in chapters {
+        target.add_chapter(id, time_base, start, end, &title)?;
+    }
+    Ok(())
+}
+
+/// Writes packets into an output as they were read, with timestamps the
+/// muxer accepts ([`settle`]). Made once the header is written.
+pub(crate) struct Passage {
+    time_bases: Vec<ff::Rational>,
+    /// Whether this container lets two packets of a stream share a decode
+    /// time (Matroska does; MP4 doesn't).
+    shared_dts: bool,
+    /// The last decode time written to each output stream.
+    last_dts: Vec<Option<i64>>,
+}
+
+impl Passage {
+    pub(crate) fn new(target: &ff::format::context::Output) -> Passage {
+        // The muxer may have changed time bases while writing the header.
+        let time_bases: Vec<_> = target.streams().map(|s| s.time_base()).collect();
+        // SAFETY: `target` is open and its output format outlives it.
+        let flags = unsafe { (*(*target.as_ptr()).oformat).flags };
+        Passage {
+            last_dts: vec![None; time_bases.len()],
+            time_bases,
+            shared_dts: flags & ffi::AVFMT_TS_NONSTRICT != 0,
+        }
+    }
+
+    /// The time base of output stream `index`.
+    pub(crate) fn time_base(&self, index: usize) -> ff::Rational {
+        self.time_bases[index]
+    }
+
+    /// Writes `packet`, read from a stream counting in `from`, as part of
+    /// output stream `index`.
+    pub(crate) fn write(
+        &mut self,
+        mut packet: ff::Packet,
+        from: ff::Rational,
+        index: usize,
+        target: &mut ff::format::context::Output,
+    ) -> Result<()> {
+        packet.rescale_ts(from, self.time_bases[index]);
+        let (pts, dts) = settle(
+            packet.pts(),
+            packet.dts(),
+            self.last_dts[index],
+            self.shared_dts,
+        );
+        packet.set_pts(pts);
+        packet.set_dts(dts);
+        if dts.is_some() {
+            self.last_dts[index] = dts;
+        }
+        packet.set_position(-1);
+        packet.set_stream(index);
+        packet
+            .write_interleaved(target)
+            .context("could not write a packet")
+    }
 }
 
 /// Timestamps (presentation, decode) for a packet that the muxer accepts,

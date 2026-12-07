@@ -1,0 +1,1043 @@
+//! The re-encode queue: which files are to be re-encoded, and how far each
+//! has got, kept on disk so that a quit, a crash, a power cut or an
+//! unplugged disk loses at most the encode in hand.
+//!
+//! [`run`] takes each file through its stages. The original is read where
+//! it is. The new file is written in a working folder on the startup disk
+//! when that has room (never more than the original's size is needed,
+//! since an encode that grows that large is stopped), and beside the
+//! original otherwise. It is checked, brought back beside the original,
+//! and only then swapped in, the original going to the Trash.
+//!
+//! Every stage is written down before it is begun, so the next [`run`]
+//! knows what it finds: an encode cut short is begun again, a finished one
+//! is brought back without being encoded twice, and a swap cut short is
+//! finished from whichever file is there. A file is remembered by its
+//! disk's identity and its path within the disk ([`crate::volume`]); while
+//! its disk is away it waits, and nothing is lost.
+
+use crate::bitrate::Cancelled;
+use crate::job::{self, Outcome, Progress};
+use crate::priority;
+use crate::remux::partial_path;
+use crate::transcode::{self, NotSmaller, Recipe};
+use crate::volume::{self, Volume};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// How far a file has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Not begun, or begun and put back.
+    Waiting,
+    /// The new file is being written.
+    Encoding,
+    /// The new file is whole and checked, and not yet beside the original.
+    Encoded,
+    /// The new file is being brought from the working folder.
+    CopyingBack,
+    /// The new file is beside the original, about to take its place.
+    Swapping,
+    /// The new file is in the original's place.
+    Done,
+    /// Left as it was, on purpose: there was nothing to gain.
+    Skipped,
+    /// Left as it was, because something went wrong.
+    Failed,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Waiting => "waiting",
+            Stage::Encoding => "encoding",
+            Stage::Encoded => "encoded",
+            Stage::CopyingBack => "copying-back",
+            Stage::Swapping => "swapping",
+            Stage::Done => "done",
+            Stage::Skipped => "skipped",
+            Stage::Failed => "failed",
+        }
+    }
+
+    fn named(name: &str) -> Stage {
+        match name {
+            "encoding" => Stage::Encoding,
+            "encoded" => Stage::Encoded,
+            "copying-back" => Stage::CopyingBack,
+            "swapping" => Stage::Swapping,
+            "done" => Stage::Done,
+            "skipped" => Stage::Skipped,
+            "failed" => Stage::Failed,
+            _ => Stage::Waiting,
+        }
+    }
+
+    /// Whether nothing more will be done to the file.
+    pub fn ended(self) -> bool {
+        matches!(self, Stage::Done | Stage::Skipped | Stage::Failed)
+    }
+}
+
+/// One file in the queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub id: i64,
+    /// The identity of the disk the file is on, and the disk's name.
+    pub volume: String,
+    pub volume_name: String,
+    /// The file's path within its disk.
+    pub path: PathBuf,
+    pub recipe: Recipe,
+    /// The original's size and the second it was last changed, as they
+    /// were when it was queued. A file that has changed since is left alone.
+    pub size: u64,
+    pub modified: i64,
+    pub stage: Stage,
+    /// The new file, while there is one that is not yet in place.
+    pub work: Option<PathBuf>,
+    /// Whether `work` is in the working folder rather than beside the
+    /// original.
+    pub staged: bool,
+    /// The new file's size, once it is whole.
+    pub new_size: Option<u64>,
+    /// Why it was skipped or failed, or what it is waiting for.
+    pub note: Option<String>,
+}
+
+impl Entry {
+    /// Where the original is now. `None` while its disk is away.
+    pub fn location(&self) -> Option<PathBuf> {
+        Volume::mounted(&self.volume).map(|volume| volume.mount.join(&self.path))
+    }
+
+    /// The file's name.
+    pub fn name(&self) -> String {
+        crate::mtp::name_of(&self.path)
+    }
+}
+
+/// The queue, kept in SQLite.
+pub struct Queue {
+    db: Mutex<Connection>,
+}
+
+const COLUMNS: &str = "id, volume, volume_name, path, recipe, size, modified, stage, work, \
+                       staged, new_size, note";
+
+impl Queue {
+    pub fn open(file: &Path) -> Result<Queue> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Queue::with(Connection::open(file)?)
+    }
+
+    pub fn in_memory() -> Result<Queue> {
+        Queue::with(Connection::open_in_memory()?)
+    }
+
+    fn with(db: Connection) -> Result<Queue> {
+        // A stage must be on disk before the work it names is begun.
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             CREATE TABLE IF NOT EXISTS queue (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 volume      TEXT NOT NULL,
+                 volume_name TEXT NOT NULL,
+                 path        TEXT NOT NULL,
+                 recipe      TEXT NOT NULL,
+                 size        INTEGER NOT NULL,
+                 modified    INTEGER NOT NULL,
+                 stage       TEXT NOT NULL,
+                 work        TEXT,
+                 staged      INTEGER NOT NULL DEFAULT 0,
+                 new_size    INTEGER,
+                 note        TEXT
+             );",
+        )?;
+        Ok(Queue { db: Mutex::new(db) })
+    }
+
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        crate::mtp::lock(&self.db)
+    }
+
+    /// Queues the file at `path` to be re-encoded as `recipe` says, and
+    /// gives its entry. A file already waiting or under way keeps the
+    /// entry it has.
+    pub fn add(&self, path: &Path, recipe: &Recipe) -> Result<Entry> {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let meta = std::fs::metadata(&path)?;
+        let volume = Volume::of(&path)?;
+        let relative = volume.relative(&path)?;
+        let relative_text = relative.to_string_lossy().into_owned();
+        let db = self.db();
+        let existing: Option<i64> = db
+            .query_row(
+                "SELECT id FROM queue WHERE volume = ?1 AND path = ?2
+                 AND stage NOT IN ('done', 'skipped', 'failed')",
+                params![volume.id, relative_text],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                db.execute(
+                    "INSERT INTO queue (volume, volume_name, path, recipe, size, modified, stage)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting')",
+                    params![
+                        volume.id,
+                        volume.name,
+                        relative_text,
+                        serde_json::to_string(recipe)?,
+                        meta.len() as i64,
+                        modified(&meta),
+                    ],
+                )?;
+                db.last_insert_rowid()
+            }
+        };
+        drop(db);
+        self.entry(id)?.context("the entry was not kept")
+    }
+
+    /// Every entry, in the order they were queued.
+    pub fn entries(&self) -> Result<Vec<Entry>> {
+        let db = self.db();
+        let mut query = db.prepare(&format!("SELECT {COLUMNS} FROM queue ORDER BY id"))?;
+        let rows = query.query_map([], read)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The entries still to be dealt with, in the order they were queued.
+    pub fn unfinished(&self) -> Result<Vec<Entry>> {
+        let mut entries = self.entries()?;
+        entries.retain(|entry| !entry.stage.ended());
+        Ok(entries)
+    }
+
+    pub fn entry(&self, id: i64) -> Result<Option<Entry>> {
+        Ok(self
+            .db()
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM queue WHERE id = ?1"),
+                [id],
+                read,
+            )
+            .optional()?)
+    }
+
+    /// How many bytes smaller the files of `ids` came out, over those
+    /// that are done.
+    pub fn saved(&self, ids: &[i64]) -> u64 {
+        self.entries()
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.stage == Stage::Done && ids.contains(&entry.id))
+            .filter_map(|entry| Some(entry.size.saturating_sub(entry.new_size?)))
+            .sum()
+    }
+
+    /// Takes an entry off the queue. One that is under way loses the new
+    /// file it had so far; its original is untouched.
+    pub fn forget(&self, id: i64) -> Result<()> {
+        if let Some(entry) = self.entry(id)? {
+            discard(&entry);
+        }
+        self.db().execute("DELETE FROM queue WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Takes every ended entry off the queue.
+    pub fn clear_ended(&self) -> Result<()> {
+        self.db().execute(
+            "DELETE FROM queue WHERE stage IN ('done', 'skipped', 'failed')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down that entry `id` is now at `stage`.
+    fn set(&self, id: i64, stage: Stage, note: Option<&str>) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET stage = ?2, note = ?3 WHERE id = ?1",
+            params![id, stage.name(), note],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down where entry `id`'s new file is, or that it has none.
+    fn set_work(&self, id: i64, work: Option<&Path>, staged: bool) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET work = ?2, staged = ?3 WHERE id = ?1",
+            params![id, work.map(|path| path.to_string_lossy()), staged],
+        )?;
+        Ok(())
+    }
+
+    fn set_new_size(&self, id: i64, size: u64) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET new_size = ?2 WHERE id = ?1",
+            params![id, size as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Puts entry `id` back to waiting, with no new file.
+    fn put_back(&self, id: i64, note: Option<&str>) -> Result<()> {
+        self.set_work(id, None, false)?;
+        self.set(id, Stage::Waiting, note)
+    }
+}
+
+fn read(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
+    let recipe: String = row.get(4)?;
+    let recipe = serde_json::from_str(&recipe).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(Entry {
+        id: row.get(0)?,
+        volume: row.get(1)?,
+        volume_name: row.get(2)?,
+        path: PathBuf::from(row.get::<_, String>(3)?),
+        recipe,
+        size: row.get::<_, i64>(5)? as u64,
+        modified: row.get(6)?,
+        stage: Stage::named(&row.get::<_, String>(7)?),
+        work: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
+        staged: row.get(9)?,
+        new_size: row.get::<_, Option<i64>>(10)?.map(|size| size as u64),
+        note: row.get(11)?,
+    })
+}
+
+/// The second a file was last changed.
+fn modified(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// Removes the new file an entry had so far, wherever it is.
+fn discard(entry: &Entry) {
+    if let Some(work) = &entry.work {
+        std::fs::remove_file(work).ok();
+    }
+    if let Some(path) = entry.location() {
+        std::fs::remove_file(partial_path(&path)).ok();
+    }
+}
+
+/// Where new files are written, and how much of that disk is left alone.
+#[derive(Debug, Clone)]
+pub struct Workplace {
+    /// The working folder, on the startup disk.
+    pub folder: PathBuf,
+    /// Bytes of the working folder's disk that are never used.
+    pub reserve: u64,
+}
+
+/// The room left free on the startup disk, whatever is being encoded.
+pub const RESERVE: u64 = 10_000_000_000;
+
+/// Room a disk must have beyond the new file's size for it to be brought
+/// back: the file system's own bookkeeping.
+const SLACK: u64 = 64 * 1024 * 1024;
+
+/// The share of a file's progress that is its encode; the rest is the new
+/// file being brought back.
+const ENCODE_SHARE: f64 = 0.97;
+
+/// What the person can ask of a run besides stopping it.
+#[derive(Default)]
+pub struct Controls {
+    /// Holds the encode in hand where it is, until cleared.
+    pub pause: AtomicBool,
+    /// Ends the run once the file in hand is done.
+    pub finish_current: AtomicBool,
+}
+
+/// How one file's turn ended.
+enum End {
+    Done,
+    /// Left as it was, with the reason.
+    Skipped(String),
+    /// Kept for the next run, with what it waits for.
+    Held(String),
+    /// The run was stopped; the file is as it was.
+    Stopped,
+}
+
+/// Works through every unfinished entry in turn, as one job: an item per
+/// file on `progress`, measured in the bytes of each original. Entries a
+/// previous run left part-way are picked up where they stood. An entry
+/// whose disk is away, or whose disk has no room for the new file, is
+/// kept, with the reason as its note and among the outcome's failures;
+/// run again when that has changed. Once `progress` is stopped, the file
+/// in hand is left as it was and the rest are not begun.
+pub fn run(
+    queue: &Queue,
+    workplace: &Workplace,
+    progress: &Progress,
+    controls: &Controls,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let entries = match queue.unfinished() {
+        Ok(entries) => entries,
+        Err(e) => {
+            outcome
+                .failed
+                .push(("The queue".to_owned(), job::reason(&e)));
+            return outcome;
+        }
+    };
+    sweep(&workplace.folder, &entries);
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| entry.location().unwrap_or_else(|| entry.path.clone()))
+        .collect();
+    progress.list(&paths);
+    for (index, entry) in entries.iter().enumerate() {
+        progress.size(index, entry.size, 1);
+    }
+
+    for (index, entry) in entries.iter().enumerate() {
+        if progress.cancelled() {
+            outcome.cancelled = true;
+            break;
+        }
+        if controls.finish_current.load(Ordering::Relaxed) && index > 0 {
+            break;
+        }
+        let name = entry.name();
+        progress.stage(index, job::Stage::Active);
+        progress.begin_file(&name);
+        // Bytes counted so far for this file, so its share is counted once.
+        let mut counted = 0u64;
+        let size = entry.size;
+        let mut report = |fraction: f64| {
+            let now = (fraction.clamp(0., 1.) * size as f64) as u64;
+            if now > counted {
+                progress.add(now - counted);
+                counted = now;
+            }
+        };
+        let result = advance(queue, entry, workplace, progress, controls, &mut report);
+        if matches!(result, Ok(End::Stopped)) {
+            progress.stage(index, job::Stage::Waiting);
+            outcome.cancelled = true;
+            break;
+        }
+        // Done or not, the file has been dealt with: the bar moves on.
+        progress.add(size.saturating_sub(counted));
+        progress.end_files(1);
+        let ended = match result {
+            Ok(End::Done) => {
+                progress.stage(index, job::Stage::Done);
+                outcome.done += 1;
+                Ok(())
+            }
+            Ok(End::Skipped(why)) => {
+                progress.stage(index, job::Stage::Skipped);
+                queue.set(entry.id, Stage::Skipped, Some(&why))
+            }
+            Ok(End::Held(why)) => {
+                progress.stage(index, job::Stage::Failed(why.clone()));
+                outcome.failed.push((name.clone(), why));
+                Ok(())
+            }
+            Ok(End::Stopped) => Ok(()),
+            Err(e) => {
+                // Whatever was written goes; the original is as it was.
+                if let Ok(Some(now)) = queue.entry(entry.id) {
+                    discard(&now);
+                }
+                let reason = job::reason(&e);
+                outcome.fail(progress, index, name.clone(), &e);
+                queue
+                    .set_work(entry.id, None, false)
+                    .and_then(|()| queue.set(entry.id, Stage::Failed, Some(&reason)))
+            }
+        };
+        if let Err(e) = ended {
+            log::warn!("re-encode queue: “{name}”: {e:#}");
+        }
+    }
+    outcome
+}
+
+/// Takes one entry as far as it will go.
+fn advance(
+    queue: &Queue,
+    entry: &Entry,
+    workplace: &Workplace,
+    progress: &Progress,
+    controls: &Controls,
+    report: &mut (dyn FnMut(f64) + Send),
+) -> Result<End> {
+    let away = || End::Held(format!("Waiting for “{}”", entry.volume_name));
+    let Some(volume) = Volume::mounted(&entry.volume) else {
+        return Ok(away());
+    };
+    let path = volume.mount.join(&entry.path);
+    let partial = partial_path(&path);
+    let id = entry.id;
+    let cancel = progress.stop_flag();
+
+    let mut stage = recover(queue, entry, &path)?;
+    if stage == Stage::Done {
+        return Ok(End::Done);
+    }
+    // As recovery left it.
+    let mut entry = queue.entry(id)?.context("the entry is gone")?;
+
+    if stage == Stage::Waiting {
+        let meta = std::fs::metadata(&path)?;
+        if meta.len() != entry.size || modified(&meta) != entry.modified {
+            bail!("It has changed since it was queued");
+        }
+        let folder = path.parent().unwrap_or(Path::new("/"));
+        std::fs::create_dir_all(&workplace.folder).ok();
+        // The new file is never larger than the original, so room for the
+        // original is room enough.
+        let staged = volume::free(&workplace.folder)
+            .is_ok_and(|free| free >= entry.size.saturating_add(workplace.reserve));
+        let work = match staged {
+            true => staged_path(&workplace.folder, id, &path),
+            false => {
+                volume::require(folder, entry.size)?;
+                partial.clone()
+            }
+        };
+        queue.set_work(id, Some(&work), staged)?;
+        queue.set(id, Stage::Encoding, None)?;
+        // Hours of work on every core: on a thread of its own, lowered,
+        // so the encode gives way to whatever else the computer is doing.
+        let encoded = priority::run_low(|| {
+            transcode::encode(&path, &work, &entry.recipe, cancel, |fraction| {
+                report(f64::from(fraction) * ENCODE_SHARE);
+                while controls.pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        });
+        match encoded {
+            Ok(()) => {}
+            Err(e) if e.is::<Cancelled>() => {
+                queue.put_back(id, None)?;
+                return Ok(End::Stopped);
+            }
+            Err(e) if e.is::<NotSmaller>() => {
+                queue.set_work(id, None, false)?;
+                return Ok(End::Skipped("Not smaller, left as it was".to_owned()));
+            }
+            // The disk went away under the encode: begin again when it is back.
+            Err(_) if Volume::mounted(&entry.volume).is_none() => {
+                std::fs::remove_file(&work).ok();
+                let held = away();
+                if let End::Held(why) = &held {
+                    queue.put_back(id, Some(why))?;
+                }
+                return Ok(held);
+            }
+            Err(e) => return Err(e),
+        }
+        let original = crate::probe::probe(&path)?;
+        transcode::verify(&original, &work, &entry.recipe)?;
+        // On the disk itself, not only handed to it, before it is relied on.
+        std::fs::File::open(&work)?.sync_all()?;
+        queue.set_new_size(id, std::fs::metadata(&work)?.len())?;
+        queue.set(id, Stage::Encoded, None)?;
+        stage = Stage::Encoded;
+        entry = queue.entry(id)?.context("the entry is gone")?;
+    }
+
+    if stage == Stage::Encoded {
+        let work = entry.work.clone().context("the new file was not kept")?;
+        if entry.staged {
+            let new_size = std::fs::metadata(&work)?.len();
+            let folder = path.parent().unwrap_or(Path::new("/"));
+            if volume::free(folder)? < new_size.saturating_add(SLACK) {
+                let why = format!(
+                    "Not enough room on {}. Empty its Trash to carry on.",
+                    volume.called()
+                );
+                queue.set(id, Stage::Encoded, Some(&why))?;
+                return Ok(End::Held(why));
+            }
+            queue.set(id, Stage::CopyingBack, None)?;
+            let brought = bring(&work, &partial, cancel, |fraction| {
+                report(ENCODE_SHARE + fraction * (1. - ENCODE_SHARE));
+            });
+            match brought {
+                Ok(()) => {}
+                Err(e) => {
+                    // The new file is still whole in the working folder.
+                    std::fs::remove_file(&partial).ok();
+                    if e.is::<Cancelled>() {
+                        queue.set(id, Stage::Encoded, None)?;
+                        return Ok(End::Stopped);
+                    }
+                    if Volume::mounted(&entry.volume).is_none() {
+                        let held = away();
+                        if let End::Held(why) = &held {
+                            queue.set(id, Stage::Encoded, Some(why))?;
+                        }
+                        return Ok(held);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        // From here the new file is the one beside the original.
+        queue.set_work(id, Some(&partial), false)?;
+        queue.set(id, Stage::Swapping, None)?;
+    }
+
+    crate::fs::trash(std::slice::from_ref(&path))
+        .context("could not move the original to the Trash")?;
+    if let Err(e) = std::fs::rename(&partial, &path) {
+        // The original is in the Trash and the new file is whole beside
+        // where it was: kept as it stands, for the next run to finish.
+        let why = format!("Could not put the new file in place: {e}");
+        queue.set(id, Stage::Swapping, Some(&why))?;
+        return Ok(End::Held(why));
+    }
+    finish(queue, id, &path)?;
+    Ok(End::Done)
+}
+
+fn finish(queue: &Queue, id: i64, path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        queue.set_new_size(id, meta.len())?;
+    }
+    queue.set_work(id, None, false)?;
+    queue.set(id, Stage::Done, None)
+}
+
+/// Works out where an entry a previous run left part-way really stands,
+/// from the files that are there, clears away what can't be used, and
+/// writes the stage down: waiting, encoded, swapping or done.
+fn recover(queue: &Queue, entry: &Entry, path: &Path) -> Result<Stage> {
+    let id = entry.id;
+    let partial = partial_path(path);
+    let whole = |file: &Path| std::fs::metadata(file).is_ok_and(|meta| meta.len() > 0);
+    match entry.stage {
+        Stage::Waiting | Stage::Encoding => {
+            // Whatever an encode cut short wrote is not a file to keep.
+            if let Some(work) = &entry.work {
+                std::fs::remove_file(work).ok();
+            }
+            queue.put_back(id, None)?;
+            Ok(Stage::Waiting)
+        }
+        Stage::Encoded | Stage::CopyingBack => {
+            // A copy cut short is made again from the working folder.
+            if entry.staged {
+                std::fs::remove_file(&partial).ok();
+            }
+            let kept = entry.work.as_deref().is_some_and(whole);
+            if kept {
+                queue.set(id, Stage::Encoded, None)?;
+                Ok(Stage::Encoded)
+            } else {
+                queue.put_back(id, None)?;
+                Ok(Stage::Waiting)
+            }
+        }
+        Stage::Swapping => match (path.exists(), whole(&partial)) {
+            // Both are there: the swap had not begun.
+            (true, true) => Ok(Stage::Swapping),
+            // The original is in the Trash and the new file is not yet
+            // named: finish.
+            (false, true) => {
+                std::fs::rename(&partial, path).context("could not put the new file in place")?;
+                finish(queue, id, path)?;
+                Ok(Stage::Done)
+            }
+            // Only one file, under the original's name: the new one if it
+            // is the size the new one was, otherwise the original.
+            (true, false) => {
+                let size = std::fs::metadata(path)?.len();
+                if entry.new_size == Some(size) && size != entry.size {
+                    finish(queue, id, path)?;
+                    Ok(Stage::Done)
+                } else {
+                    queue.put_back(id, None)?;
+                    Ok(Stage::Waiting)
+                }
+            }
+            (false, false) => bail!("Neither the original nor the new file is there"),
+        },
+        Stage::Done | Stage::Skipped | Stage::Failed => Ok(entry.stage),
+    }
+}
+
+/// Where entry `id`'s new file is written in the working folder: named
+/// for the entry, with the original's extension so that it is written in
+/// the same container.
+fn staged_path(folder: &Path, id: i64, original: &Path) -> PathBuf {
+    let mut name = id.to_string();
+    if let Some(extension) = original.extension() {
+        name = format!("{name}.{}", extension.to_string_lossy());
+    }
+    folder.join(name)
+}
+
+/// Removes from the working folder every file that no unfinished entry
+/// is keeping there: what a crash or a forgotten entry left behind.
+fn sweep(folder: &Path, entries: &[Entry]) {
+    let Ok(listing) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for file in listing.flatten() {
+        let path = file.path();
+        let ours = path
+            .file_stem()
+            .is_some_and(|stem| stem.to_string_lossy().parse::<i64>().is_ok());
+        let kept = entries
+            .iter()
+            .any(|entry| entry.work.as_deref() == Some(path.as_path()));
+        if ours && !kept {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+}
+
+/// Brings the whole new file at `from` to `to`, and removes `from`: a
+/// rename when both are on one disk, a copy otherwise. Either way `to` is
+/// on its disk, not only handed to it, when this returns.
+fn bring(from: &Path, to: &Path, cancel: &AtomicBool, progress: impl FnMut(f64)) -> Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy(from, to, cancel, progress)?;
+    std::fs::remove_file(from).ok();
+    Ok(())
+}
+
+/// Bytes read and written at a time.
+const CHUNK: usize = 4 * 1024 * 1024;
+
+/// Copies `from` to `to`, which must not exist, and sees it onto the disk.
+/// A copy that is stopped, fails or comes out the wrong size is an error;
+/// what was written is left for the caller to remove.
+fn copy(from: &Path, to: &Path, cancel: &AtomicBool, mut progress: impl FnMut(f64)) -> Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let total = source.metadata()?.len();
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(Cancelled);
+        }
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        target.write_all(&buffer[..read])?;
+        done += read as u64;
+        if total > 0 {
+            progress(done as f64 / total as f64);
+        }
+    }
+    target.sync_all()?;
+    if done != total || target.metadata()?.len() != total {
+        bail!("The copy came out a different size");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Rule;
+    use crate::transcode::{Encoder, Quality};
+
+    const RECIPE: Recipe = Recipe {
+        stream: 0,
+        width: 320,
+        height: 180,
+        encoder: Encoder::Fast,
+        quality: Quality::Balanced,
+        audio: Rule::Keep,
+    };
+
+    /// A folder with an "original" in it, the queue with that file in it,
+    /// and a working folder. The files are not media: nothing here encodes.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        queue: Queue,
+        original: PathBuf,
+        workplace: Workplace,
+        entry: Entry,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let original = root.join("Film (2019).mkv");
+        std::fs::write(&original, vec![b'o'; 4000]).unwrap();
+        let folder = root.join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let queue = Queue::in_memory().unwrap();
+        let entry = queue.add(&original, &RECIPE).unwrap();
+        Fixture {
+            _dir: dir,
+            queue,
+            original,
+            workplace: Workplace { folder, reserve: 0 },
+            entry,
+        }
+    }
+
+    impl Fixture {
+        /// Leaves the entry as a run that died at `stage` would have, with
+        /// its new file (if any) at `work`.
+        fn left_at(&self, stage: Stage, work: Option<&Path>, staged: bool) {
+            self.queue.set_work(self.entry.id, work, staged).unwrap();
+            self.queue.set(self.entry.id, stage, None).unwrap();
+        }
+
+        fn now(&self) -> Entry {
+            self.queue.entry(self.entry.id).unwrap().unwrap()
+        }
+
+        fn run(&self) -> Outcome {
+            run(
+                &self.queue,
+                &self.workplace,
+                &Progress::default(),
+                &Controls::default(),
+            )
+        }
+
+        fn staged(&self) -> PathBuf {
+            staged_path(&self.workplace.folder, self.entry.id, &self.original)
+        }
+
+        fn partial(&self) -> PathBuf {
+            partial_path(&self.original)
+        }
+    }
+
+    #[test]
+    fn a_file_is_queued_once_and_remembered_by_its_disk() {
+        let f = fixture();
+        assert_eq!(f.entry.stage, Stage::Waiting);
+        assert_eq!(f.entry.size, 4000);
+        assert_eq!(f.entry.recipe, RECIPE);
+        assert_eq!(f.entry.location().as_deref(), Some(f.original.as_path()));
+        assert_eq!(f.entry.name(), "Film (2019).mkv");
+        // Queued again while it waits, it keeps its entry.
+        let again = f.queue.add(&f.original, &RECIPE).unwrap();
+        assert_eq!(again.id, f.entry.id);
+        assert_eq!(f.queue.entries().unwrap().len(), 1);
+        // Once ended it can be queued afresh.
+        f.queue.set(f.entry.id, Stage::Failed, Some("x")).unwrap();
+        assert!(f.queue.unfinished().unwrap().is_empty());
+        assert_ne!(f.queue.add(&f.original, &RECIPE).unwrap().id, f.entry.id);
+        f.queue.clear_ended().unwrap();
+        assert_eq!(f.queue.entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_queue_outlasts_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("queue.sqlite");
+        let original = dir.path().join("film.mkv");
+        std::fs::write(&original, "film").unwrap();
+        let id = {
+            let queue = Queue::open(&file).unwrap();
+            let entry = queue.add(&original, &RECIPE).unwrap();
+            queue.set(entry.id, Stage::Encoded, None).unwrap();
+            entry.id
+        };
+        let queue = Queue::open(&file).unwrap();
+        let entry = queue.entry(id).unwrap().unwrap();
+        assert_eq!(entry.stage, Stage::Encoded);
+        assert_eq!(entry.recipe, RECIPE);
+    }
+
+    #[test]
+    fn an_encode_cut_short_is_cleared_away_and_begun_again() {
+        let f = fixture();
+        let work = f.staged();
+        std::fs::write(&work, "half a film").unwrap();
+        f.left_at(Stage::Encoding, Some(&work), true);
+        let stage = recover(&f.queue, &f.now(), &f.original).unwrap();
+        assert_eq!(stage, Stage::Waiting);
+        assert!(!work.exists());
+        assert_eq!(f.now().work, None);
+        assert_eq!(std::fs::read(&f.original).unwrap().len(), 4000);
+    }
+
+    #[test]
+    fn a_finished_encode_is_brought_back_without_being_encoded_again() {
+        let f = fixture();
+        let work = f.staged();
+        std::fs::write(&work, "the new film").unwrap();
+        f.left_at(Stage::Encoded, Some(&work), true);
+        let outcome = f.run();
+        assert_eq!(outcome.done, 1, "{:?}", outcome.failed);
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"the new film");
+        assert!(!work.exists());
+        assert!(!f.partial().exists());
+        let entry = f.now();
+        assert_eq!(entry.stage, Stage::Done);
+        assert_eq!(entry.new_size, Some(12));
+        assert_eq!(entry.work, None);
+    }
+
+    #[test]
+    fn a_copy_back_cut_short_is_made_again() {
+        let f = fixture();
+        let work = f.staged();
+        std::fs::write(&work, "the new film").unwrap();
+        std::fs::write(f.partial(), "the new").unwrap();
+        f.left_at(Stage::CopyingBack, Some(&work), true);
+        assert_eq!(f.run().done, 1);
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"the new film");
+        assert!(!f.partial().exists());
+    }
+
+    #[test]
+    fn a_copy_back_with_nothing_to_copy_begins_again() {
+        let f = fixture();
+        std::fs::write(f.partial(), "the new").unwrap();
+        f.left_at(Stage::CopyingBack, Some(&f.staged()), true);
+        let stage = recover(&f.queue, &f.now(), &f.original).unwrap();
+        assert_eq!(stage, Stage::Waiting);
+        assert!(!f.partial().exists());
+    }
+
+    #[test]
+    fn a_swap_cut_short_is_finished_from_whichever_file_is_there() {
+        // Before the original was moved: both files are there.
+        let f = fixture();
+        std::fs::write(f.partial(), "the new film").unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        assert_eq!(f.run().done, 1);
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"the new film");
+
+        // After the original went to the Trash, before the rename.
+        let f = fixture();
+        std::fs::write(f.partial(), "the new film").unwrap();
+        std::fs::remove_file(&f.original).unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        assert_eq!(f.run().done, 1);
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"the new film");
+        assert_eq!(f.now().stage, Stage::Done);
+
+        // After the rename, before it was written down.
+        let f = fixture();
+        std::fs::write(&f.original, "the new film").unwrap();
+        f.queue.set_new_size(f.entry.id, 12).unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        assert_eq!(f.run().done, 1);
+        assert_eq!(f.now().stage, Stage::Done);
+
+        // Both gone: said, not guessed at.
+        let f = fixture();
+        std::fs::remove_file(&f.original).unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        let outcome = f.run();
+        assert_eq!(outcome.done, 0);
+        assert!(outcome.failed[0].1.contains("Neither"), "{outcome:?}");
+        assert_eq!(f.now().stage, Stage::Failed);
+    }
+
+    #[test]
+    fn a_file_whose_disk_is_away_waits_and_keeps_its_place() {
+        let f = fixture();
+        f.queue
+            .db()
+            .execute(
+                "UPDATE queue SET volume = 'unplugged', volume_name = 'Backup'",
+                [],
+            )
+            .unwrap();
+        let outcome = f.run();
+        assert_eq!(outcome.done, 0);
+        assert_eq!(outcome.failed[0].1, "Waiting for “Backup”");
+        let entry = f.now();
+        assert_eq!(entry.stage, Stage::Waiting);
+        assert_eq!(entry.location(), None);
+        assert_eq!(std::fs::read(&f.original).unwrap().len(), 4000);
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_queued_is_left_alone() {
+        let f = fixture();
+        std::fs::write(&f.original, "something else now").unwrap();
+        let outcome = f.run();
+        assert!(outcome.failed[0].1.contains("changed"), "{outcome:?}");
+        assert_eq!(f.now().stage, Stage::Failed);
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"something else now");
+    }
+
+    #[test]
+    fn a_stopped_run_begins_nothing() {
+        let f = fixture();
+        let progress = Progress::default();
+        progress.cancel();
+        let outcome = run(&f.queue, &f.workplace, &progress, &Controls::default());
+        assert!(outcome.cancelled);
+        assert_eq!(f.now().stage, Stage::Waiting);
+    }
+
+    #[test]
+    fn the_working_folder_keeps_only_what_the_queue_is_keeping() {
+        let f = fixture();
+        let kept = f.staged();
+        let orphan = f.workplace.folder.join("9999.mkv");
+        let stranger = f.workplace.folder.join("notes.txt");
+        for file in [&kept, &orphan, &stranger] {
+            std::fs::write(file, "x").unwrap();
+        }
+        f.left_at(Stage::Encoded, Some(&kept), true);
+        sweep(&f.workplace.folder, &f.queue.unfinished().unwrap());
+        assert!(kept.exists());
+        assert!(!orphan.exists());
+        assert!(stranger.exists(), "not ours to remove");
+        // Forgetting an entry takes its new file with it.
+        f.queue.forget(f.entry.id).unwrap();
+        assert!(!kept.exists());
+        assert!(f.original.exists());
+    }
+
+    #[test]
+    fn a_copy_arrives_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        let data: Vec<u8> = (0..CHUNK + 1234).map(|i| i as u8).collect();
+        std::fs::write(&from, &data).unwrap();
+        let mut last = 0.;
+        copy(&from, &to, &AtomicBool::new(false), |fraction| {
+            last = fraction
+        })
+        .unwrap();
+        assert_eq!(last, 1.);
+        assert_eq!(std::fs::read(&to).unwrap(), data);
+        // Nothing is written over.
+        assert!(copy(&from, &to, &AtomicBool::new(false), |_| {}).is_err());
+        std::fs::remove_file(&to).unwrap();
+        let err = copy(&from, &to, &AtomicBool::new(true), |_| {}).unwrap_err();
+        assert!(err.is::<Cancelled>());
+    }
+}

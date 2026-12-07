@@ -80,6 +80,10 @@ pub struct Stream {
     pub color_space: Option<String>,
     pub color_transfer: Option<String>,
     pub color_primaries: Option<String>,
+    /// Carries Dolby Vision metadata, with or without an HDR10 picture
+    /// underneath.
+    #[serde(default)]
+    pub dolby_vision: bool,
 
     // Audio
     pub sample_rate: Option<u32>,
@@ -110,6 +114,7 @@ impl Stream {
             color_space: None,
             color_transfer: None,
             color_primaries: None,
+            dolby_vision: false,
             sample_rate: None,
             channels: None,
             channel_layout: None,
@@ -275,6 +280,7 @@ fn read_stream(stream: &ff::Stream) -> Stream {
                     out.bit_depth = Some(desc.comp[0].depth as u32).filter(|d| *d > 0);
                 }
             }
+            out.dolby_vision = has_dolby_vision(stream);
             out.color_space = params.color_space().name().map(str::to_owned);
             out.color_transfer = params
                 .color_transfer_characteristic()
@@ -301,6 +307,21 @@ fn read_stream(stream: &ff::Stream) -> Stream {
         _ => {}
     }
     out
+}
+
+/// Whether a stream carries a Dolby Vision configuration record.
+pub(crate) fn has_dolby_vision(stream: &ff::Stream) -> bool {
+    // SAFETY: the parameters are valid for the life of `stream`, and the
+    // side data array is as long as its count says.
+    unsafe {
+        let params = &*stream.parameters().as_ptr();
+        if params.coded_side_data.is_null() || params.nb_coded_side_data <= 0 {
+            return false;
+        }
+        std::slice::from_raw_parts(params.coded_side_data, params.nb_coded_side_data as usize)
+            .iter()
+            .any(|entry| entry.type_ == ffi::AVPacketSideDataType::DOVI_CONF)
+    }
 }
 
 fn tags<'a>(iter: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {

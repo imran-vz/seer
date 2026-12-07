@@ -940,6 +940,43 @@ impl Inspector {
             })
             .collect::<Vec<_>>();
 
+        // With many streams, marking them all (or all the subtitles) and
+        // unticking the few to keep beats ticking the many to remove.
+        let every: Vec<usize> = info.streams.iter().map(|s| s.index).collect();
+        let subtitles: Vec<usize> = info
+            .streams_of(StreamKind::Subtitle)
+            .map(|s| s.index)
+            .collect();
+        let mark = |id: &'static str, label: &'static str, streams: Vec<usize>| {
+            ui::Button::new(id, label)
+                .small()
+                .disabled(running)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.unwanted.extend(streams.iter().copied());
+                    cx.notify();
+                }))
+        };
+        let marks = (info.streams.len() >= MARKS_FROM).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(size::GAP)
+                .pb(size::GAP_SMALL)
+                .child(mark("mark-all", "Mark All", every))
+                .when(subtitles.len() > 1, |this| {
+                    this.child(mark("mark-subtitles", "Mark Subtitles", subtitles))
+                })
+                .child(
+                    ui::Button::new("unmark-all", "Unmark All")
+                        .small()
+                        .disabled(running || unwanted.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.unwanted.clear();
+                            cx.notify();
+                        })),
+                )
+        });
+
         let path = entry.path.clone();
         let action = match rewriting {
             Some((id, kind, files, queued, item)) => {
@@ -1040,6 +1077,7 @@ impl Inspector {
                         .text_size(text::SMALL)
                         .line_height(text::SMALL_LINE)
                         .font_features(theme::tabular())
+                        .children(marks)
                         .children(rows),
                 ),
             )
@@ -2347,6 +2385,10 @@ fn named_stream(stream: &Stream, alone: bool) -> (String, Vec<String>) {
     };
     (name, details)
 }
+
+/// How many streams a file has before its list starts with the buttons
+/// that mark all of them.
+const MARKS_FROM: usize = 3;
 
 /// What a screen reader says for a stream's removal checkbox: the track
 /// ("Audio 2" when the file has more than one of its kind), its codec, its

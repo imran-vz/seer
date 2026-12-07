@@ -21,7 +21,8 @@ actions!(
         NewFolder,
         Rename,
         RevealInFinder,
-        CleanUpStreamNames,
+        CleanUp,
+        Reencode,
         MoveToTrash,
         // Edit
         Copy,
@@ -108,7 +109,7 @@ pub enum Needs {
     Local,
     /// Something has been copied.
     Pasteboard,
-    /// Clean Up has videos to check here.
+    /// Clean Up and Re-encode have videos to check here.
     CleanUp,
     Back,
     Forward,
@@ -317,7 +318,8 @@ pub fn command_menus() -> Vec<CommandMenu> {
         cmd!(Reveal, RevealInFinder, N::Local),
         Entry::Separator,
         cmd!(AnalyzeBitrate, AnalyzeBitrate, N::SingleMedia),
-        cmd!(CleanUpStreamNames, CleanUpStreamNames, N::CleanUp),
+        cmd!(CleanUp, CleanUp, N::CleanUp),
+        cmd!(Reencode, Reencode, N::CleanUp),
         Entry::Separator,
         cmd!(MoveToTrash, MoveToTrash, N::Selection),
     ];

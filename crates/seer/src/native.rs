@@ -179,3 +179,28 @@ pub fn eject(path: &Path) -> bool {
         .unmountAndEjectDeviceAtURL_error(&url)
         .is_ok()
 }
+
+/// Keeps the computer from sleeping for as long as it is held, as a long
+/// job needs. The display may still sleep.
+pub struct Awake(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+);
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: the token is the one `beginActivity` gave, ended once.
+        unsafe { objc2_foundation::NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
+}
+
+/// Tells the system a long job is under way, for `reason`, so it does not
+/// put the computer to sleep or throttle the app until the token is let go.
+pub fn keep_awake(reason: &str) -> Awake {
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo};
+    Awake(
+        NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiated,
+            &NSString::from_str(reason),
+        ),
+    )
+}

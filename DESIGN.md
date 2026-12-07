@@ -240,6 +240,13 @@ chart is not grey on grey when the accent is Graphite.
   checkmark. An audio-only folder never shows Video; opening one while
   sorted by Video falls back visibly to a sort it can show, never to a
   hidden one.
+- Clean Up's table: Year 40, Streams 56 and Changes 132 are fixed
+  (`size::CLEANUP_YEAR`, `CLEANUP_STREAMS`, `CLEANUP_CHANGES`); the rest
+  is shared out to Name (four parts), Video (two), Audio and Subtitles
+  (three each), Name never under 96pt (`CLEANUP_NAME_MIN`). A stream's
+  Rename and Remove marks each take 80pt (`CLEANUP_MARK`), so they line
+  up down the table. Its rule switches are 232pt for three choices and
+  176pt for two (`MODE_SWITCH`, `MODE_SWITCH_SMALL`).
 - Radius scale: 4 inline (checkbox, segment, crumb), 6 control (buttons,
   fields, selection, tooltips), 10 card (popovers, menus), 14 overlay
   (sheets). No radius literals. Menus share the card corner with
@@ -354,7 +361,7 @@ All in `ui.rs`; see its doc comments for signatures.
   row; lower down it keeps GPUI's placement by the pointer, flipped above
   near the bottom edge.
 - **Checkbox.** Square, 14pt, for independent choices (stream removal,
-  Clean Up rows). It always has an accessible label in words (a debug
+  Clean Up's Rename and Remove marks). It always has an accessible label in words (a debug
   build asserts it): a stream's says which track it removes ("Remove Audio
   2, AAC, Tamil", the number among tracks of its kind, its language and
   title) and, while checked, "Will be removed". The whole row is the mouse target; the box alone takes
@@ -379,9 +386,9 @@ All in `ui.rs`; see its doc comments for signatures.
     its menu is open; a disabled one says why (its tooltip) or
     "Unavailable". The stand-in caption buttons are named too.
   - A Checkbox is a checkbox with its checked state, its required
-    `accessible_label` and an optional description (Clean Up passes the
-    track, the proposed name and the reason; Streams the track and "Will
-    be removed").
+    `accessible_label` and an optional description (Clean Up's Rename passes the
+    track, the old and new name and the reason; a Remove the track and
+    "Will be removed").
   - `segmented` is a radio group of radio buttons with their checked
     state, `tabs` a tab list of tabs with the selected one, each with its
     label and position.
@@ -416,8 +423,9 @@ All in `ui.rs`; see its doc comments for signatures.
   compact: 420 wide, no separator, no footer band, the buttons under the
   status line. The keyboard stays inside it: Tab and Shift-Tab cycle its
   controls (the kit's focus trap). It opens with focus on its first control
-  (the first checkbox of a review), and moves focus there again when its
-  content is replaced or the focused control goes away. A focused button
+  and moves focus there again when its content is replaced. A sheet that
+  fills the window takes the focus itself when the focused control goes
+  away (a row scrolled out of a table), so its keys keep working. A focused button
   takes Return and Space itself, so a sheet with a body applies a change
   only from its focused Fix button, never from Return elsewhere; a
   checkbox takes Space only. A compact sheet's default (Done) also runs on
@@ -480,7 +488,7 @@ All in `ui.rs`; see its doc comments for signatures.
   back and forward. Return renames. Space (or Cmd-Y) is Quick Look. Cmd-Delete moves to
   Trash. Cmd-Shift-N new folder. Cmd-Shift-. toggles hidden files. Cmd-F
   search. Cmd-Opt-I inspector. Cmd-Opt-S sidebar. Cmd-R reveal in Finder.
-  Cmd-B analyse bit rate. Cmd-Shift-K clean up stream names. Cmd-Shift-J
+  Cmd-B analyse bit rate. Cmd-Shift-K Clean Up. Cmd-Shift-J
   shows activity. Ctrl-Return opens the focused row's context menu
   (Shift+F10 or the Menu key elsewhere).
 - **Quick Look.** Space opens a preview of the lead selected row and
@@ -569,28 +577,145 @@ All in `ui.rs`; see its doc comments for signatures.
   readout. The aggregate trace is labelled "All streams"; a mixed
   aggregate is drawn so it cannot be taken for a video-only trace, which is
   `data_video`; audio-only files draw in `data_audio`.
-- **Clean Up.** Two-line rows: checkbox, stream identity ("Audio 2 · AAC ·
-  Tamil"), the old name struck through, an arrow, the new name; under it the
-  reason in small secondary text, never truncated. Status: "5 names to fix
-  in 2 videos". A file that could not be read is counted and named ("6
-  videos checked · 1 couldn't be read"); "every stream name is tidy" only
-  when every candidate was read and nothing was skipped. **Clean Up reviews
-  a complete scan**: Fix stays disabled until the scan has finished, and
-  folders or files the scan could not open are counted and named ("1
-  folder couldn't be read"). Track names are written in one order
-  everywhere: the list, Clean Up's proposals and the inspector agree
-  ("Mono AAC"). After a fix only the ticked issues show as
-  fixed. The status names the scope ("7 videos checked, including
-  subfolders") and its numbers agree with the list it shows. The identity
-  column is as wide as its widest label; names wrap onto a second line
-  before anything is truncated. Clean Up is live: one eligibility rule,
+- **Clean Up.** One sheet that fills the window (`Sheet::fill`) for every
+  video under the current folder, subfolders included: rules, a table,
+  a footer. **Rules** are segmented controls above the table and are
+  remembered: Stream names (Leave, Standard, Remove), Subtitles (Keep
+  All, English Only; the default), Duplicate tracks (Keep All, Best
+  Only), and Show (All, Changes). A rule marks streams; it never hides
+  what it marked. English Only keeps English and forced English
+  subtitles and never removes one with no language tag; Best Only keeps
+  the best of several audio tracks in one language. **The table** has
+  one row per film: Name and Year (read from the file's name, else a
+  "Title (Year)" folder, else a year folder), Streams, then Video, Audio
+  and Subtitles, each a count and what the tracks are ("2 · 5.1 AC-3
+  English · Mono AAC Tamil"), and Changes ("Rename 4 · Remove 3"). Every
+  column title sorts (`ui::column_title`, as in the list); Name ascending
+  is the default, a count column sorts largest first, and ties fall back
+  to the name. **A row unfolds** (its chevron; the header's chevron
+  unfolds all) into one line per stream, and one for the file's title:
+  identity ("Audio 2 · Mono AAC Tamil"), the name with the old one struck
+  through, an arrow and the new one, the reason in small secondary text,
+  then Rename and Remove checkboxes in fixed columns. A flagged name is
+  ticked; a name that is merely not the standard one is offered unticked.
+  A tick or untick by hand outlasts a change of rules. **Each film with
+  something marked has a tick of its own**, before its chevron, and only
+  ticked films are cleaned up; the header's tick sets every listed film
+  at once, so "untick all, then tick these fifteen" is two gestures and
+  fifteen clicks. **Shift-click runs**: on a film's tick it sets every listed film
+  from the tick last clicked to this one the same way, and on a Remove
+  mark every stream of that film between the two. Marking a stream by
+  hand ticks its film. An unticked
+  film keeps its proposal, in secondary, and the footer counts it ("4
+  more not ticked"). A film with three or more streams unfolds under a
+  row of Small buttons, Mark All, Mark Subtitles (with two or more) and
+  Unmark All, so the few streams to keep are unticked instead of the many
+  to remove ticked; the inspector's Remove streams list starts with the
+  same three. A stream marked
+  for removal is struck through whole. A file keeps at least one stream:
+  one with every stream marked reads "Must keep a stream" and is left
+  out. Track names are written in one order everywhere: the list, Clean
+  Up's proposals and the inspector agree ("Mono AAC"). **The count is
+  honest**: the status names the scope ("7 videos in “Movies”, including
+  subfolders · 36 streams"), a file or folder that could not be read is
+  listed and named ("Couldn’t be read"), the footer says what the button
+  will do ("9 names to fix and 12 streams to remove in 6 videos.
+  Rewritten without re-encoding. Originals go to the Trash.") and the
+  button counts the files ("Clean Up 6 Videos"). It stays disabled until
+  the scan has finished. Clean Up is live: one eligibility rule,
   re-evaluated on every listing, enables the toolbar button, the command,
   the folder context menu and the Main Menu item; it is disabled in a
-  folder with no videos. **Fix starts a job** (see Jobs): the sheet then
-  shows each file's progress ("Waiting", "Rewriting… 34%", "Fixed", "Not
-  changed" with its reason) and offers "Stop Rewrite" beside the default
-  "Run in Background", which closes the sheet with the job still running;
-  Escape and Return do the same. Keyboard: see Sheet.
+  folder with no videos. **Clean Up starts one job** (see Jobs), one
+  rewrite per file carrying its renames and removals together: the
+  Changes column then shows each file's progress ("Waiting", "Rewriting…
+  34%", "Cleaned up", "Not changed" with its reason) and the footer
+  offers "Stop Rewrite" beside the default "Run in Background", which
+  closes the sheet with the job still running. A file is read again when
+  its rewrite ends, so the table shows what is now on disk and the sheet
+  can be used again without reopening. Keyboard: Tab reaches the rules,
+  the column titles, each disclosure and each mark; Page Up, Page Down,
+  Home and End scroll the table, as do the arrows while the sheet itself
+  holds focus; otherwise see Sheet.
+- **Re-encode.** The one place Seer gives up quality for space, so it
+  says what each file costs and saves before anything starts. One sheet
+  that fills the window (`Sheet::fill`), built like Clean Up: rules, a
+  table, a footer, one job. Cmd-Shift-E. **Rules** are segmented controls
+  and are remembered: Resolution (Keep, 1440p, 1080p; a picture is fitted
+  inside the size, never stretched and never enlarged), Encoder (Fast:
+  HEVC on the Mac's hardware; Smallest: AV1 in software, about half the
+  size at a third of the speed), Quality (Smaller, Balanced, Higher),
+  Audio (Keep; Shrink Lossless; 7.1 to 5.1) and Show (All, Worth Doing).
+  Video is always written 10-bit. **The table** has one row per video:
+  Name, Year, Resolution ("4K", "1440p", "1080p"; sorted by picture
+  size), Video ("HEVC 10-bit HDR"), Bit rate, Audio ("7.1 DTS-HD MA ·
+  5.1 AC-3"; sorted lossless first, then by channels, then by bit rate),
+  Size, After (the estimated size and what is saved) and Time (the
+  estimated encode). Every column title sorts; the saving, largest
+  first, is the default. Three filters narrow the list: Resolution,
+  Audio Format and Channels. Each is a segmented control that
+  starts at Any and offers only what the folder holds; one with a single
+  thing to offer is left out. A filter hides rows, never unticks them:
+  the button counts every ticked video, listed or not.
+  **A row is ticked only when it is worth doing.** A file the rules would
+  not change, or whose video is already at or under the bit rate it would
+  be given, is listed unticked with its reason in secondary ("Already
+  1440p", "Already small"); it can still be ticked by hand. Dolby Vision
+  is not re-encoded: its picture is wrong without its metadata, so the
+  row reads "Dolby Vision, not supported yet" and has no tick. HDR10 and
+  HLG keep their transfer, primaries and mastering metadata. **Audio is
+  copied unless the rule says otherwise.** Shrink Lossless writes
+  lossless mono, stereo and 5.1 tracks (TrueHD, DTS-HD MA, FLAC, PCM) as
+  E-AC-3, at 640 kbps for 5.1, and leaves 7.1 as it is; 7.1 to 5.1 also
+  mixes lossless 7.1 down to 5.1. A lossy track is never encoded again,
+  a track carrying Atmos or DTS:X is only ever copied, and so is a
+  lossless track already near the size it would come to. A converted
+  track keeps its language, flags and place in time, and loses a title
+  that named its old format ("TrueHD 7.1"). The Audio cell's tooltip
+  says which tracks would change, and what they save is in the estimate. Subtitles, chapters, attachments, tags and
+  dispositions are kept. **The count is honest**: the footer reads
+  "Re-encode 15 Videos" beside "Saves about 210 GB · about 18 hours",
+  and both are labelled estimates until a file is done, when its row
+  shows what it came to. **Where the work happens.** The original is read
+  where it is; it is never copied to another disk first, since the
+  encoder, not the disk, sets the pace. The new file is written to a
+  working folder on the startup disk, checked, copied back beside the
+  original, and only then swapped in; a removable disk is written for
+  the minutes of that copy, not the hours of the encode. The working
+  folder never needs more than the original's size, because an encode
+  that grows to that size is stopped ("Not smaller, left as it was").
+  When the startup disk hasn't that much free beyond a 10 GB reserve,
+  the new file is written beside the original instead and the row says
+  so before the job starts. A file is left alone when its own disk has
+  no room for the new copy ("Not enough room on “Backup”"). **The
+  check** before a swap: the new file opens, runs as long as the
+  original to within a second, has every stream it should, and its last
+  seconds decode. **Originals go to the Trash**, and on a disk with a
+  Trash of its own the space comes back only when it is emptied: the
+  receipt says so ("Saved 212 GB. Empty the Trash to reclaim it."). **It
+  survives being interrupted.** The queue and each file's stage (Waiting,
+  Encoding, Encoded, Copying back, Swapping, Done) are written to
+  SQLite, keyed by the disk's identity and the file's path. On the next
+  launch Seer offers to carry on: a file that was encoding starts again,
+  one already encoded resumes at its copy back, and a swap cut short is
+  finished from whichever file is there. A file changed since it was
+  queued is left alone. A disk that goes away holds its files ("Waiting
+  for “Backup”") while the rest carry on; they are taken up again when
+  it returns. Files nobody is keeping are cleared from the working
+  folder at the start of each run. **While it runs** the Mac is kept
+  awake and the sheet shows the job: each row's state ("Waiting",
+  "Encoding… 42%", "Saved 11.2 GB"), and in the footer the file it is on
+  and about how long is left, with Pause, Stop Encode (the file in hand
+  is left as it was) and Run in Background. The activity popover has the
+  same Pause, and Stop After This File. A re-encode that stopped short
+  keeps what is left in its queue: its block in the popover offers Carry
+  On. One re-encode runs at a time, and it takes turns with rewrites; a
+  sheet opened while one runs shows it, and can start another when it
+  ends. Its receipt reads "Re-encoded 15 videos, saved 212 GB". **The
+  encode gives way to everything else**: it runs on a thread of its own
+  at low priority, with the decoder's, resizer's and encoder's threads
+  lowered as they start (`seer_core::priority`), so an idle Mac encodes
+  at full speed and a busy one stays quick. The system's own hardware
+  encoder threads are left to the system.
 - **Modality.** Sheets for a task on the current window (bulk rename, stream
   cleanup). Popovers for transient detail (jobs). A sheet that starts a job
   is a view of it, never its owner: closing the sheet leaves the job
@@ -610,7 +735,7 @@ All in `ui.rs`; see its doc comments for signatures.
   fixes). Every job is owned by `Jobs`, not by the view that started it,
   reports through one `seer_core::job::Progress` (items, each with a stage,
   bytes and a reason when it fails) and is shown the same way. Non-modal.
-  One status-bar trigger ("Copying 4 items · 44%", "Fixing 6 names · 12%",
+  One status-bar trigger ("Copying 4 items · 44%", "Cleaning up 3 files · 12%",
   "2 jobs · 30%", with a slim bar and a chevron that says it opens) opens
   the activity popover: one block per job, one row per item with its state
   at the trailing edge, counts labelled ("4 items, 6 files"; a rewrite
@@ -618,7 +743,7 @@ All in `ui.rs`; see its doc comments for signatures.
   Copy", "Stop Move", or "Stop Rewrite", which leaves the file in hand as
   it was. No circled X means stop. A finished transfer reads "6.38 GB · 4
   items, 6 files". On completion the status bar keeps a check and "Copied
-  4 items to Archive" ("Fixed 6 names in 3 files") for 4 seconds; a failed
+  4 items to Archive" ("Fixed 6 names and removed 9 streams in 3 files") for 4 seconds; a failed
   or stopped result keeps a visible cue in the status bar until dismissed,
   even beside a newer job. View → Show Activity (Cmd-Shift-J, Ctrl-J
   elsewhere) opens the details from the keyboard whenever a job runs or a
@@ -708,8 +833,9 @@ are designed, not verified.
   bytes (today a pointer tooltip names a segment), a keyboard route to an
   inspector title that still clips after two lines, and a disclosure for a
   failed Clean Up rewrite's reason (today a tooltip);
-- Clean Up stacking an unusually long old and new name on lines of their
-  own;
+- a row cursor in Clean Up's table (today Tab reaches every disclosure
+  and mark, and the paging keys scroll), and choosing the language its
+  subtitle rule keeps (today English);
 - the first frame of a video in place of its system icon in the
   inspector header.
 
@@ -764,8 +890,9 @@ it opens on.
 ## Engineering rules
 
 - **Stack.** Rust, GPUI via `gpui-kit` (pinned exactly). FFmpeg libraries
-  in-process for probing, packet reads and lossless remuxing; the `ffmpeg`
-  binary only for re-encoding. SQLite (`rusqlite`, bundled) for cache and job
+  in-process for probing, packet reads, lossless remuxing and
+  re-encoding (`seer_core::transcode`): VideoToolbox for HEVC, SVT-AV1
+  for AV1. The `ffmpeg` binary is run only by the integration tests. SQLite (`rusqlite`, bundled) for cache and job
   history. `objc2` for AppKit, ImageIO, Core Graphics (PDF pages) and
   AVFoundation (playback). syntect, with bat's grammars, for syntax
   colours.

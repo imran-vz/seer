@@ -505,17 +505,29 @@ dialog.zoom button {
 <section id="cleanup">
   <div class="wrap">
     <div class="head">
-      <p class="label">Stream names <kbd>⇧⌘K</kbd></p>
+      <p class="label">Clean Up <kbd>⇧⌘K</kbd></p>
       <div>
-        <h2>Fix the names a download came with.</h2>
-        <p class="intro">Files often arrive with a web address where a track title should be, or "English" on the Tamil track. Clean Up Stream Names checks every video under a folder, however deep, and proposes a plain replacement such as "5.1 AC-3 448 kbps". Untick what you'd rather keep and fix the rest in one pass. The fix runs in the background: close the sheet and keep browsing, and follow it in the status bar.</p>
+        <h2>See every film's streams, and tidy them in one pass.</h2>
+        <p class="intro">Clean Up lists every video under a folder, however deep: its name and year, how many streams it has, and what they are. Sort by any column to find the film with nine subtitles. Three rules mark what to tidy everywhere at once: titles that carry a web address or say "English" on the Tamil track, subtitles that aren't in English, and lower-quality copies of a track. Unfold a film to rename or remove any single stream, and tick only the films you want done now. Each file is rewritten once, without re-encoding, in the background: close the sheet and keep browsing, and follow it in the status bar.</p>
       </div>
     </div>
     <figure class="shot body-indent">
       <button class="zoom-btn" type="button" data-zoom>
-        <div class="crop" style="--x:532;--y:284;--w:1296;--h:876"><img src="{{img:mac-light-stream-name-clean-up}}" width="2360" height="1440" loading="lazy" alt="The Clean Up Stream Names sheet: six names to fix in two videos. Each row strikes through the old title, such as a mirror web address or English on a Tamil track, and shows the replacement, such as 1080p H.264 or Stereo AAC, with the reason. A Fix 6 Names button sits at the bottom."></div>
+        <div class="crop" style="--x:48;--y:56;--w:2264;--h:1336"><img src="{{img:mac-light-clean-up}}" width="2360" height="1440" loading="lazy" alt="The Clean Up sheet: a table of seven films with their year, stream count, and video, audio and subtitle tracks, under rules for stream names, subtitles and duplicate tracks. One film is unfolded, under Mark All, Mark Subtitles and Unmark All buttons: web addresses in its names are struck through beside their replacements, such as 1080p H.264, and its French, Spanish and German subtitles are ticked for removal while English and English Forced stay. Only two of the films are ticked, so the button at the bottom reads Clean Up 2 Videos."></div>
       </button>
     </figure>
+  </div>
+</section>
+
+<section id="reencode">
+  <div class="wrap">
+    <div class="head">
+      <p class="label">Re-encode <kbd>⇧⌘E</kbd></p>
+      <div>
+        <h2>Shrink the films that are bigger than your screen.</h2>
+        <p class="intro">Re-encode lists every video under a folder with its resolution, codec, bit rate, audio and size, and beside each what encoding it again would save and about how long that would take. Sort by any column, and filter by resolution, audio format and channels to find the 4K films with 7.1 TrueHD. Choose the size to fit the picture in, hardware HEVC or AV1 for the smallest files, and the quality; only the videos worth doing start ticked. Each new file is encoded on the startup disk, checked, copied back and swapped in, and the original goes to the Trash. Subtitles, chapters and HDR10 are kept. Audio is copied unless you ask for lossless tracks to be shrunk to Dolby Digital Plus or 7.1 folded to 5.1; Atmos and DTS:X are never touched, and Dolby Vision is left alone. The encode runs at low priority, so the Mac stays quick while it works. The queue survives a quit, a crash or an unplugged disk, so a week of encoding can be paused and carried on.</p>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -728,7 +740,8 @@ dialog.zoom button {
         <h3>Media and view</h3>
         <ul>
           <li><span>Analyse bit rate</span><span><kbd>⌘B</kbd></span></li>
-          <li><span>Clean up stream names</span><span><kbd>⇧⌘K</kbd></span></li>
+          <li><span>Clean Up</span><span><kbd>⇧⌘K</kbd></span></li>
+          <li><span>Re-encode</span><span><kbd>⇧⌘E</kbd></span></li>
           <li><span>Show or hide the sidebar</span><span><kbd>⌥⌘S</kbd></span></li>
           <li><span>Show or hide the inspector</span><span><kbd>⌥⌘I</kbd></span></li>
         </ul>

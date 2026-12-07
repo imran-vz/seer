@@ -1,11 +1,13 @@
 //! Seer's engine: file listing, media probing, bitrate analysis, caching,
-//! previews and Android devices over USB.
+//! previews, rewriting and re-encoding files, and Android devices over USB.
 //!
 //! Nothing here knows about the UI. Every function is synchronous and safe to
 //! call from a background thread.
 
+pub mod audio;
 pub mod bitrate;
 pub mod cache;
+pub mod cleanup;
 pub mod fingerprint;
 pub mod format;
 pub mod frames;
@@ -15,11 +17,16 @@ pub mod job;
 pub mod mtp;
 pub mod naming;
 pub mod preview;
+pub mod priority;
 pub mod probe;
+pub mod queue;
 pub mod recommend;
+pub mod reencode;
 pub mod remux;
 pub mod titles;
+pub mod transcode;
 pub mod transfer;
+pub mod volume;
 
 /// Must be called once before any probing.
 pub fn init() -> anyhow::Result<()> {
