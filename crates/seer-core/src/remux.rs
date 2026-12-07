@@ -240,7 +240,7 @@ pub fn rewrite(
     cancel: &AtomicBool,
     progress: impl FnMut(f32),
 ) -> Result<()> {
-    let temporary = sibling(path);
+    let temporary = partial_path(path);
     copy_with(path, &temporary, edits, cancel, progress)?;
     if let Err(e) = crate::fs::trash(&[path.to_owned()]) {
         std::fs::remove_file(&temporary).ok();
@@ -306,9 +306,10 @@ pub fn rewrite_all(files: &[(PathBuf, Edits)], progress: &job::Progress) -> job:
     outcome
 }
 
-/// A hidden path next to `path` with the same extension, so FFmpeg picks the
-/// same container.
-fn sibling(path: &Path) -> PathBuf {
+/// Where the new copy of `path` is written until it is complete: a hidden
+/// path next to it with the same extension, so FFmpeg picks the same
+/// container.
+pub fn partial_path(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())

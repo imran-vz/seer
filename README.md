@@ -19,7 +19,7 @@ built to are in [DESIGN.md](DESIGN.md).
 - **Bit rate analysis** — Per-stream bit rate chart and statistics
 - **Lossless stream removal** — Drop unwanted audio, subtitle and other streams without re-encoding; Seer suggests duplicates and says why, and the original goes to the Trash
 - **Stream name clean-up** — Review every video under a folder for stream titles that carry a web address or don't describe their stream, and fix them in one go
-- **Background jobs** — Copies, moves, stream removal and name fixes all run in the background with their progress in the status bar; open it (or View › Show Activity) for each file's progress, any errors and a Stop button, and keep browsing while they run
+- **Background jobs** — Copies, moves, stream removal and name fixes all run in the background with their progress in the status bar; open it (or View › Show Activity) for each file's progress, any errors and a Stop button, and keep browsing while they run. Rewrites take turns on the disk, and quitting while a job runs asks first, so no file is left half-written. Seer logs jobs, quits and crashes to `~/Library/Logs/Seer/Seer.log`
 - **Name suggestions** — Clean `Title (Year)` and `Show S01E02` names, worked out offline from the file name, with optional suggestions from Anthropic, OpenAI or OpenRouter using your own API key (stored in the Keychain; only text is sent)
 - **File operations** — Copy, move, rename, new folder, Reveal in Finder, Move to Trash; a folder on the same APFS disk is cloned in one call, and copies to another disk run several files at once, faster than `cp` and `ditto` in every case measured
 - **Cache** — Analysis results persist in SQLite, keyed by a file fingerprint, so a file that changes is analysed again

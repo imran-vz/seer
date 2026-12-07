@@ -277,6 +277,8 @@ pub struct Workspace {
     alt_alone: bool,
     /// The checkmarks last given to the Mac menu bar.
     menu_checks: Option<Availability>,
+    /// Whether Show Activity had anything to show when jobs last reported.
+    activity: bool,
 }
 
 /// How each sort is saved between launches. Any other, or an unknown name,
@@ -428,9 +430,15 @@ impl Workspace {
         // The sidebar lists devices as they come and go.
         let devices = Devices::global(cx);
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
-        // Show Activity follows what there is to show.
-        cx.observe(&Jobs::global(cx), |_, _, cx| cx.notify())
-            .detach();
+        // Show Activity follows what there is to show; the window is drawn
+        // again only when that changes, not on every report of progress.
+        cx.observe(&Jobs::global(cx), |this, jobs, cx| {
+            let activity = jobs.read(cx).has_details();
+            if std::mem::replace(&mut this.activity, activity) != activity {
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Selection colours and titlebar dimming depend on whether the window
         // is key.
@@ -494,6 +502,7 @@ impl Workspace {
             main_menu_focus: cx.focus_handle(),
             alt_alone: false,
             menu_checks: None,
+            activity: false,
         }
     }
 

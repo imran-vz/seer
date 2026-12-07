@@ -389,6 +389,16 @@ pub fn trash() -> &'static str {
     }
 }
 
+/// Where Seer writes its log: the Mac's own place for logs, so Console
+/// finds it (~/Library/Logs/Seer/Seer.log); beside its data elsewhere.
+/// Follows the OS actually running, not a simulated one.
+pub fn log_file() -> Option<std::path::PathBuf> {
+    match host() {
+        Os::Mac => Some(dirs::home_dir()?.join("Library/Logs/Seer/Seer.log")),
+        _ => Some(dirs::data_dir()?.join("Seer").join("Seer.log")),
+    }
+}
+
 /// Where Seer keeps API keys: the system's secret store, by its own name.
 pub fn key_store() -> &'static str {
     match os() {

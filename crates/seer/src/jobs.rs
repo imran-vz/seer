@@ -7,13 +7,22 @@
 //! view leaves the job running. Views observe this entity and repaint.
 //!
 //! A file is in at most one rewrite at a time: a job is not started on a
-//! file another is rewriting ([`Jobs::rewriting`]).
+//! file another is rewriting ([`Jobs::rewriting`]). Rewrites run one job at
+//! a time, since each reads and writes whole files and several at once
+//! only slow each other down: a rewrite started while another runs waits
+//! its turn, listed and stoppable meanwhile ([`Job::queued`]).
+//!
+//! Quitting while jobs run asks first ([`request_quit`]); stopping them
+//! leaves a file being rewritten as it was. Every job's start and end is
+//! written to Seer's log (`logging`).
 
 use crate::browser::folder_name;
 use crate::devices::Devices;
 use crate::library::Library;
 use crate::theme::motion;
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EventEmitter, Global, PromptLevel, SharedString, Task,
+};
 use seer_core::format;
 use seer_core::job::{ItemStatus, Outcome, Progress, Stage};
 use seer_core::remux::{self, Edits};
@@ -67,6 +76,12 @@ impl Kind {
             Kind::Move => "Stop Move",
             Kind::FixNames { .. } | Kind::RemoveStreams { .. } => "Stop Rewrite",
         }
+    }
+
+    /// Whether it rewrites files in place, and so waits for any other
+    /// rewrite to finish first.
+    pub fn rewrites(self) -> bool {
+        self.mode().is_none()
     }
 
     /// What its items are called when they are counted.
@@ -184,8 +199,19 @@ pub struct Job {
     /// The files a rewrite changes in place, in the order of its items.
     pub files: Vec<PathBuf>,
     pub progress: Arc<Progress>,
-    _task: Task<()>,
+    /// Waiting for the rewrite before it to finish; nothing has begun.
+    pub queued: bool,
+    /// How many items it has, and the folder a transfer goes into or the
+    /// first file a rewrite changes, for saying how it ended.
+    count: usize,
+    place: String,
+    /// The work itself, until it is begun.
+    work: Option<Work>,
+    task: Option<Task<()>>,
 }
+
+/// What a job does on its background thread.
+type Work = Box<dyn FnOnce(&Progress) -> Outcome + Send>;
 
 impl Job {
     /// What the folder a transfer goes into says while it runs: "Copying 4
@@ -282,6 +308,11 @@ pub struct Jobs {
     next_id: usize,
     /// Watchers are being repainted a few times a second while jobs run.
     ticking: bool,
+    /// The question asked before quitting is on screen.
+    asking_to_quit: bool,
+    /// Stop and Quit was chosen: jobs are being stopped, and the app quits
+    /// once the last has ended.
+    quitting: bool,
 }
 
 struct GlobalJobs(Entity<Jobs>);
@@ -298,6 +329,8 @@ impl Jobs {
             details_open: false,
             next_id: 0,
             ticking: false,
+            asking_to_quit: false,
+            quitting: false,
         });
         cx.set_global(GlobalJobs(jobs));
     }
@@ -438,10 +471,19 @@ impl Jobs {
     /// Stops a job. A transfer ends within a moment, once the device lets
     /// go; a rewrite puts the file in hand back as it was.
     pub fn cancel(&mut self, id: usize, cx: &mut Context<Self>) {
-        if let Some(job) = self.running.iter().find(|job| job.id == id) {
-            job.progress.cancel();
-            cx.notify();
+        let Some(job) = self.running.iter().find(|job| job.id == id) else {
+            return;
+        };
+        job.progress.cancel();
+        if job.queued {
+            // Nothing was begun, so it ends here.
+            let outcome = Outcome {
+                cancelled: true,
+                ..Outcome::default()
+            };
+            self.complete(id, outcome, cx);
         }
+        cx.notify();
     }
 
     /// Copies or moves `sources` into `dest` in the background.
@@ -459,14 +501,17 @@ impl Jobs {
         let count = sources.len();
         let place = folder_name(&dest);
         let target = dest.clone();
+        let work = move |progress: &Progress| transfer::run(&sources, &target, mode, progress);
+        let progress = Arc::new(Progress::default());
         self.start(
             kind,
             count,
             place,
             Some(dest),
             Vec::new(),
+            progress,
+            Box::new(work),
             cx,
-            move |progress| transfer::run(&sources, &target, mode, progress),
         );
     }
 
@@ -492,9 +537,20 @@ impl Jobs {
             self.failures.remove(path);
         }
         let first = folder_name(&paths[0]);
-        let (id, progress) = self.start(kind, paths.len(), first, None, paths.clone(), cx, {
-            move |progress| remux::rewrite_all(&files, progress)
-        });
+        // Listed now, so a rewrite waiting its turn already shows its files.
+        let progress = Arc::new(Progress::default());
+        progress.list(&paths);
+        let work = move |progress: &Progress| remux::rewrite_all(&files, progress);
+        let id = self.start(
+            kind,
+            paths.len(),
+            first,
+            None,
+            paths.clone(),
+            progress.clone(),
+            Box::new(work),
+            cx,
+        );
         Some(Started {
             id,
             progress,
@@ -502,9 +558,10 @@ impl Jobs {
         })
     }
 
-    /// Runs `work` on a background thread as a job of `kind` with `count`
-    /// items, and keeps how it ended. `place` is the folder a transfer goes
-    /// into, or the first file a rewrite changes.
+    /// Adds a job of `kind` with `count` items, and runs `work` on a
+    /// background thread now, or once the rewrite before it has finished.
+    /// `place` is the folder a transfer goes into, or the first file a
+    /// rewrite changes.
     #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
@@ -513,32 +570,22 @@ impl Jobs {
         place: String,
         dest: Option<PathBuf>,
         files: Vec<PathBuf>,
+        progress: Arc<Progress>,
+        work: Work,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&Progress) -> Outcome + Send + 'static,
-    ) -> (usize, Arc<Progress>) {
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
-        let progress = Arc::new(Progress::default());
-        let label = kind.label(count, &place).into();
-        let task = cx.spawn({
-            let progress = progress.clone();
-            async move |this, cx| {
-                let run = progress.clone();
-                let outcome = cx.background_spawn(async move { work(&run) }).await;
-                this.update(cx, |this, cx| {
-                    let job = this.running.iter().position(|job| job.id == id);
-                    let files = job
-                        .map(|at| this.running.remove(at).files)
-                        .unwrap_or_default();
-                    this.settle(kind, &files, &outcome, &progress, cx);
-                    let (ending, summary) = ending(kind, &outcome, count, &place);
-                    this.finish(id, kind, ending, summary, progress, cx);
-                    cx.emit(JobsEvent::Finished);
-                    cx.notify();
-                })
-                .ok();
+        let queued = kind.rewrites() && self.running.iter().any(|job| job.kind.rewrites());
+        let label: SharedString = kind.label(count, &place).into();
+        log::info!(
+            "job {id}: {label}{}",
+            if queued {
+                ", after the rewrite before it"
+            } else {
+                ""
             }
-        });
+        );
         self.running.push(Job {
             id,
             kind,
@@ -546,12 +593,119 @@ impl Jobs {
             action: kind.action(count).into(),
             dest,
             files,
-            progress: progress.clone(),
-            _task: task,
+            progress,
+            queued,
+            count,
+            place,
+            work: Some(work),
+            task: None,
         });
+        if !queued {
+            self.launch(id, cx);
+        }
         self.tick(cx);
         cx.notify();
-        (id, progress)
+        id
+    }
+
+    /// Begins the work of job `id` on a background thread.
+    fn launch(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(job) = self.running.iter_mut().find(|job| job.id == id) else {
+            return;
+        };
+        let Some(work) = job.work.take() else {
+            return;
+        };
+        job.queued = false;
+        let progress = job.progress.clone();
+        job.task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx.background_spawn(async move { work(&progress) }).await;
+            this.update(cx, |this, cx| this.complete(id, outcome, cx))
+                .ok();
+        }));
+    }
+
+    /// Job `id` has ended with `outcome`: keeps how it went, starts the
+    /// next rewrite waiting its turn, and quits once the last job has
+    /// stopped after Stop and Quit.
+    fn complete(&mut self, id: usize, outcome: Outcome, cx: &mut Context<Self>) {
+        let Some(at) = self.running.iter().position(|job| job.id == id) else {
+            return;
+        };
+        let mut job = self.running.remove(at);
+        // This may be the task now ending; let it finish rather than drop it.
+        if let Some(task) = job.task.take() {
+            task.detach();
+        }
+        self.settle(job.kind, &job.files, &outcome, &job.progress, cx);
+        let (ending, summary) = ending(job.kind, &outcome, job.count, &job.place);
+        log::info!("job {id}: {summary}");
+        for (name, reason) in &outcome.failed {
+            log::warn!("job {id}: “{name}”: {reason}");
+        }
+        self.finish(id, job.kind, ending, summary, job.progress.clone(), cx);
+        if job.kind.rewrites() && !self.quitting {
+            let next = self.running.iter().find(|job| job.queued).map(|job| job.id);
+            if let Some(next) = next {
+                self.launch(next, cx);
+            }
+        }
+        cx.emit(JobsEvent::Finished);
+        if self.quitting && self.running.is_empty() {
+            log::info!("quit: every job has stopped");
+            cx.quit();
+        }
+        cx.notify();
+    }
+
+    /// Stops every job and quits once they have all ended, so a file being
+    /// rewritten is put back as it was rather than cut off. A job that
+    /// does not stop in time is left behind.
+    fn stop_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = true;
+        log::info!(
+            "quit: stopping {}",
+            format::count(self.running.len(), "job")
+        );
+        let ids: Vec<usize> = self.running.iter().map(|job| job.id).collect();
+        // A job waiting its turn ends at once; the last to end quits
+        // (`complete`).
+        for id in ids {
+            self.cancel(id, cx);
+        }
+        if self.running.is_empty() {
+            return;
+        }
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(QUIT_WAIT).await;
+            log::warn!("quit: jobs did not stop within {QUIT_WAIT:?}; quitting anyway");
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// The app is quitting without having asked (the system is logging
+    /// out, say). Stops every job and removes the partial copy of each file
+    /// being rewritten, so nothing half-written is left beside it.
+    pub fn abandon(&mut self) {
+        for job in &self.running {
+            job.progress.cancel();
+            if !job.kind.rewrites() || job.queued {
+                continue;
+            }
+            let items = job.progress.items(0, job.files.len());
+            for (path, item) in job.files.iter().zip(items) {
+                if item.stage == Stage::Active {
+                    std::fs::remove_file(remux::partial_path(path)).ok();
+                }
+            }
+        }
+        if !self.running.is_empty() {
+            log::warn!(
+                "quit: {} left unfinished",
+                format::count(self.running.len(), "job")
+            );
+        }
     }
 
     /// What a job that just ended changes elsewhere: rewritten files are
@@ -642,6 +796,79 @@ impl Jobs {
 
 /// How often running jobs are redrawn.
 const TICK: Duration = Duration::from_millis(100);
+/// How long Stop and Quit waits for jobs to stop before quitting anyway.
+const QUIT_WAIT: Duration = Duration::from_secs(10);
+
+/// Quits, asking first when jobs are running: they are stopped, and a file
+/// being rewritten is put back as it was, before the app goes. Quit and
+/// closing the window both come here.
+pub fn request_quit(cx: &mut App) {
+    let jobs = Jobs::global(cx);
+    let (running, asking, quitting) = {
+        let jobs = jobs.read(cx);
+        (jobs.running.len(), jobs.asking_to_quit, jobs.quitting)
+    };
+    if asking || quitting {
+        return;
+    }
+    if running == 0 {
+        log::info!("quit");
+        cx.quit();
+        return;
+    }
+    let message = match running {
+        1 => "Quit while a job is running?".to_owned(),
+        n => format!("Quit while {n} jobs are running?"),
+    };
+    let detail = "Seer stops them first. A file being rewritten is left as it was, \
+                  and items not yet copied or moved stay where they are.";
+    let window = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next());
+    let answer = window.and_then(|window| {
+        window
+            .update(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &message,
+                    Some(detail),
+                    &["Stop and Quit", "Cancel"],
+                    cx,
+                )
+            })
+            .ok()
+    });
+    let Some(answer) = answer else {
+        // No window to ask in: stop them and go.
+        jobs.update(cx, |jobs, cx| jobs.stop_and_quit(cx));
+        return;
+    };
+    jobs.update(cx, |jobs, _| jobs.asking_to_quit = true);
+    cx.spawn(async move |cx| {
+        let stop = answer.await == Ok(0);
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                jobs.asking_to_quit = false;
+                if stop {
+                    jobs.stop_and_quit(cx);
+                }
+            })
+        });
+    })
+    .detach();
+}
+
+/// Whether the window may close now. It is the app's only window, so
+/// closing it quits: while jobs run, that asks first instead.
+pub fn window_may_close(cx: &mut App) -> bool {
+    let jobs = Jobs::global(cx);
+    let jobs = jobs.read(cx);
+    if jobs.quitting || jobs.running.is_empty() {
+        return true;
+    }
+    cx.defer(request_quit);
+    false
+}
 
 #[cfg(test)]
 mod tests {

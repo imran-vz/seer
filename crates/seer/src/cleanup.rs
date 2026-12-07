@@ -44,12 +44,13 @@ pub fn worth_reviewing<'a>(items: impl IntoIterator<Item = &'a Entry>) -> bool {
         .any(|item| !item.hidden && (item.is_dir() || item.kind == Kind::Video))
 }
 
+#[derive(PartialEq)]
 enum FileState {
     Waiting,
     /// In this review's job, behind the file in hand.
     Queued,
-    /// In hand, this far through.
-    Rewriting(f32),
+    /// In hand, this far through, in whole percent.
+    Rewriting(u8),
     /// Rewritten with `fix`; only the issues in the set were written.
     Fixed(Fix, HashSet<usize>),
     Failed(SharedString),
@@ -157,9 +158,12 @@ impl Cleanup {
             scan: None,
             focus: cx.focus_handle(),
         };
+        // Jobs report several times a second while any runs; the sheet is
+        // drawn again only when something it shows has changed.
         cx.observe(&Jobs::global(cx), |this, _, cx| {
-            this.sync(cx);
-            cx.notify();
+            if this.sync(cx) {
+                cx.notify();
+            }
         })
         .detach();
         this.start_scan(cx);
@@ -172,18 +176,22 @@ impl Cleanup {
     }
 
     /// Brings each file's state up to date with the jobs: this review's
-    /// own, and any other that has taken one of its files on.
-    fn sync(&mut self, cx: &App) {
+    /// own, and any other that has taken one of its files on. Says whether
+    /// anything changed.
+    fn sync(&mut self, cx: &App) -> bool {
         let jobs = Jobs::global(cx);
         let jobs = jobs.read(cx);
+        let mut changed = false;
         if let Some(run) = &mut self.run {
-            run.running = jobs.is_running(run.id);
+            let running = jobs.is_running(run.id);
+            changed |= run.running != running;
+            run.running = running;
             let items = run.progress.items(0, run.items.len());
             for ((f, written), item) in run.items.iter().zip(items) {
-                self.files[*f].state = match item.stage {
+                let state = match item.stage {
                     Stage::Active if run.running => FileState::Rewriting(match item.bytes_total {
-                        0 => 0.,
-                        total => item.bytes_done as f32 / total as f32,
+                        0 => 0,
+                        total => (item.bytes_done.min(total) * 100 / total) as u8,
                     }),
                     Stage::Waiting if run.running => FileState::Queued,
                     // Stopped before it was done: as it was, and can be
@@ -192,6 +200,11 @@ impl Cleanup {
                     Stage::Done => FileState::Fixed(run.fix, written.clone()),
                     Stage::Failed(reason) => FileState::Failed(reason.into()),
                 };
+                let file = &mut self.files[*f];
+                if file.state != state {
+                    file.state = state;
+                    changed = true;
+                }
             }
         }
         let ours: HashSet<usize> = self
@@ -203,8 +216,10 @@ impl Cleanup {
         for (f, file) in self.files.iter_mut().enumerate() {
             if !ours.contains(&f) && file.open() && jobs.rewriting(&file.path).is_some() {
                 file.state = FileState::Elsewhere;
+                changed = true;
             }
         }
+        changed
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
@@ -537,9 +552,9 @@ impl Cleanup {
                     let state = match &file.state {
                         FileState::Waiting => state,
                         FileState::Queued => state.text_color(t.secondary_label).child("Waiting"),
-                        FileState::Rewriting(fraction) => state
+                        FileState::Rewriting(percent) => state
                             .text_color(t.secondary_label)
-                            .child(format!("Rewriting… {}", format::percent(*fraction))),
+                            .child(format!("Rewriting… {percent}%")),
                         FileState::Elsewhere => match jobs.read(cx).rewriting(&file.path) {
                             Some(_) => state
                                 .text_color(t.secondary_label)

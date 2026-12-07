@@ -7,6 +7,7 @@ mod devices;
 mod inspector;
 mod jobs;
 mod library;
+mod logging;
 mod native;
 mod pictures;
 mod platform;
@@ -26,7 +27,9 @@ use theme::size;
 use workspace::Workspace;
 
 fn main() {
+    logging::init();
     if let Err(e) = seer_core::init() {
+        log::error!("could not start FFmpeg: {e:#}");
         eprintln!("Seer could not start FFmpeg: {e:#}");
         std::process::exit(1);
     }
@@ -48,7 +51,16 @@ fn main() {
             jobs::Jobs::init(cx);
 
             bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            // Asks first while jobs run, so none is cut off mid-file.
+            cx.on_action(|_: &Quit, cx| jobs::request_quit(cx));
+            // A quit that can't be refused (logging out): leave nothing
+            // half-written behind.
+            cx.on_app_quit(|cx| {
+                jobs::Jobs::global(cx).update(cx, |jobs, _| jobs.abandon());
+                log::logger().flush();
+                async {}
+            })
+            .detach();
             cx.on_action(|_: &Hide, cx| cx.hide());
             cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
             cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -56,6 +68,7 @@ fn main() {
             // A single-window app ends when its window closes.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    log::info!("quit: the window closed");
                     cx.quit();
                 }
             })
@@ -100,6 +113,9 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
+                // Closing the only window quits, so it asks first while
+                // jobs run.
+                window.on_window_should_close(cx, |_, cx| jobs::window_may_close(cx));
                 cx.new(|cx| Workspace::new(&saved, window, cx))
             })
             .expect("could not open the main window");

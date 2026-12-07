@@ -111,6 +111,9 @@ pub struct Inspector {
     tab: Tab,
     /// Indexes of the streams marked for removal in the Streams tab.
     unwanted: HashSet<usize>,
+    /// The pane showed something a job changes when jobs last reported, so
+    /// it is drawn once more when that stops.
+    showing_job: bool,
     library: Entity<Library>,
     /// The chart's readout: the sample under the pointer, or the one chosen
     /// from the keyboard while the chart has focus.
@@ -134,9 +137,25 @@ impl Inspector {
         let library = Library::global(cx);
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         // A copy into the folder shown changes what its summary says, and a
-        // rewrite of the file shown moves its progress on.
-        cx.observe(&Jobs::global(cx), |_, _, cx| cx.notify())
-            .detach();
+        // rewrite of the file shown moves its progress on. Jobs report
+        // several times a second; nothing else here depends on them.
+        cx.observe(&Jobs::global(cx), |this, jobs, cx| {
+            let jobs = jobs.read(cx);
+            let showing = match this.items.as_slice() {
+                [] => this
+                    .folder
+                    .as_ref()
+                    .is_some_and(|folder| jobs.incoming(&folder.dir).is_some()),
+                items => items.iter().any(|item| {
+                    jobs.rewriting(&item.path).is_some() || jobs.failure(&item.path).is_some()
+                }),
+            };
+            if showing || std::mem::replace(&mut this.showing_job, showing) {
+                this.showing_job = showing;
+                cx.notify();
+            }
+        })
+        .detach();
         let chart_focus = cx.focus_handle().tab_stop(true);
         // A readout chosen from the keyboard belongs to the chart's focus.
         cx.on_blur(&chart_focus, window, |this, _, cx| {
@@ -152,6 +171,7 @@ impl Inspector {
             width: Rc::new(Cell::new(px(0.))),
             tab: Tab::Info,
             unwanted: HashSet::new(),
+            showing_job: false,
             library,
             readout: None,
             chart_focus,
@@ -819,7 +839,7 @@ impl Inspector {
             let jobs = jobs.read(cx);
             let rewriting = jobs
                 .rewriting(&entry.path)
-                .map(|(job, item)| (job.id, job.kind, job.files.len(), item));
+                .map(|(job, item)| (job.id, job.kind, job.files.len(), job.queued, item));
             (rewriting, jobs.failure(&entry.path).cloned())
         };
         let running = rewriting.is_some();
@@ -922,7 +942,7 @@ impl Inspector {
 
         let path = entry.path.clone();
         let action = match rewriting {
-            Some((id, kind, files, item)) => {
+            Some((id, kind, files, queued, item)) => {
                 let fraction = match item.bytes_total {
                     0 => 0.,
                     total => item.bytes_done as f32 / total as f32,
@@ -930,6 +950,7 @@ impl Inspector {
                 // Stop ends the whole job, so say so when it holds more
                 // files than this one.
                 let state = match (&item.stage, files) {
+                    _ if queued => "Waiting for another rewrite to finish…".to_owned(),
                     (Stage::Waiting, _) => "Waiting for the files before it…".to_owned(),
                     (_, 1) => format!("Rewriting the file… {}", format::percent(fraction)),
                     (_, n) => format!(

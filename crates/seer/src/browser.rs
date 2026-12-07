@@ -2241,7 +2241,14 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                 .flex_col()
                 .gap(size::GAP_SMALL)
                 .child(ui::progress_bar(job.progress.fraction(), cx))
-                .child(small(t.secondary_label).child(job_summary(&detail, job.kind)));
+                .child(small(t.secondary_label).child(match job.queued {
+                    // Rewrites take turns; this one has not begun.
+                    true => format!(
+                        "Waiting for the rewrite before it · {}",
+                        format::count(detail.items, job.kind.noun())
+                    ),
+                    false => job_summary(&detail, job.kind),
+                }));
             blocks.push(job_block(id, header, body, &job.progress, &detail, &t, cx));
         }
         for finished in state.finished().collect::<Vec<_>>().into_iter().rev() {

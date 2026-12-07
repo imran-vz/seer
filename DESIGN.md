@@ -633,6 +633,17 @@ All in `ui.rs`; see its doc comments for signatures.
   button wherever the job was started; Clean Up shows it as "Being
   rewritten" and leaves it out. A rewrite that fails leaves its reason
   beside the file in the inspector until the file is rewritten again.
+  **Rewrites take turns**: each reads and writes whole files, so a rewrite
+  started while another runs waits ("Waiting for the rewrite before it"),
+  listed and stoppable meanwhile, and begins when that one ends. Copies and
+  moves don't wait. **Quitting never cuts a job off**: Quit, or closing the
+  window, while a job runs asks first ("Quit while 2 jobs are running?",
+  Stop and Quit / Cancel); Stop and Quit stops every job, leaving a file
+  being rewritten as it was, and quits once they have ended. A quit that
+  can't be refused (logging out) removes the partial copy of any file
+  being rewritten. Seer writes each job's start and end, quits and panics
+  to its log (`platform::log_file`; ~/Library/Logs/Seer/Seer.log on the
+  Mac).
 - **Location.** With the search field active at tight widths, the current
   folder's crumb keeps enough room to be read and the parent folders stay
   reachable (the "…" menu remains). When a menu, popover or
