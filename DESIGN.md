@@ -516,7 +516,9 @@ All in `ui.rs`; see its doc comments for signatures.
   one-line description, `actions::APP`): first in the app menu on the Mac,
   last in the Main Menu elsewhere. View has "Show Activity", enabled only
   while a job runs or a receipt is retained (`Jobs::has_details`);
-  dismissing the last receipt disables it.
+  dismissing the last receipt disables it. "Show Re-encode" follows it,
+  enabled while a re-encode runs or this window keeps a Re-encode sheet
+  that was sent to the background.
   Commands that need more input end with an ellipsis. Wording comes from
   `platform::label`; the folder chooser is "Open Folder…" in the menu and
   on the empty-folder button alike. Disclosures are sentence case ("Show 4
@@ -703,10 +705,15 @@ All in `ui.rs`; see its doc comments for signatures.
   it returns. Files nobody is keeping are cleared from the working
   folder at the start of each run. **While it runs** the Mac is kept
   awake and the sheet shows the job: each row's state ("Waiting",
-  "Encoding… 42%", "Saved 11.2 GB"), and in the footer the file it is on
-  and about how long is left, with Pause, Stop Encode (the file in hand
-  is left as it was) and Run in Background. The activity popover has the
-  same Pause, and Stop After This File. A re-encode that stopped short
+  "Encoding… 42%"; once done, After says "Saved 11.2 GB" and Time how
+  long the encode took, pauses left out), and in the footer the file it
+  is on and about how long is left, with Pause, Stop Encode (the file in
+  hand is left as it was) and Run in Background. Run in Background hides
+  the sheet but keeps it as it was (rules, filters, ticks, sort, scroll):
+  View › Show Re-encode, Show Videos in the activity popover, or
+  Re-encode again in the same folder while the job runs brings it back.
+  The activity popover has the same Pause, and Stop After This File, and
+  each finished file there reads "Saved 1.2 GB in 42 min". A re-encode that stopped short
   keeps what is left in its queue: its block in the popover offers Carry
   On. One re-encode runs at a time, and it takes turns with rewrites; a
   sheet opened while one runs shows it, and can start another when it

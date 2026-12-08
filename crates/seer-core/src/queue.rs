@@ -28,7 +28,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// How far a file has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,7 +385,9 @@ pub struct Controls {
 
 /// How one file's turn ended.
 enum End {
-    Done,
+    /// In place. `encoded` when the encode itself ran in this turn, rather
+    /// than in an earlier run this one took up.
+    Done { encoded: bool },
     /// Left as it was, with the reason.
     Skipped(String),
     /// Kept for the next run, with what it waits for.
@@ -448,7 +450,18 @@ pub fn run(
                 counted = now;
             }
         };
-        let result = advance(queue, entry, workplace, progress, controls, &mut report);
+        // How long the file took, less the time it was held paused.
+        let began = Instant::now();
+        let mut held = Duration::ZERO;
+        let result = advance(
+            queue,
+            entry,
+            workplace,
+            progress,
+            controls,
+            &mut held,
+            &mut report,
+        );
         if matches!(result, Ok(End::Stopped)) {
             progress.stage(index, job::Stage::Waiting);
             outcome.cancelled = true;
@@ -458,7 +471,14 @@ pub fn run(
         progress.add(size.saturating_sub(counted));
         progress.end_files(1);
         let ended = match result {
-            Ok(End::Done) => {
+            Ok(End::Done { encoded }) => {
+                let took = encoded.then(|| began.elapsed().saturating_sub(held));
+                let after = queue
+                    .entry(entry.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| e.new_size);
+                progress.result(index, took, after);
                 progress.stage(index, job::Stage::Done);
                 outcome.done += 1;
                 Ok(())
@@ -499,6 +519,7 @@ fn advance(
     workplace: &Workplace,
     progress: &Progress,
     controls: &Controls,
+    held: &mut Duration,
     report: &mut (dyn FnMut(f64) + Send),
 ) -> Result<End> {
     let away = || End::Held(format!("Waiting for “{}”", entry.volume_name));
@@ -512,8 +533,9 @@ fn advance(
 
     let mut stage = recover(queue, entry, &path)?;
     if stage == Stage::Done {
-        return Ok(End::Done);
+        return Ok(End::Done { encoded: false });
     }
+    let encoded = stage == Stage::Waiting;
     // As recovery left it.
     let mut entry = queue.entry(id)?.context("the entry is gone")?;
 
@@ -542,8 +564,13 @@ fn advance(
         let encoded = priority::run_low(|| {
             transcode::encode(&path, &work, &entry.recipe, cancel, |fraction| {
                 report(f64::from(fraction) * ENCODE_SHARE);
-                while controls.pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(200));
+                if controls.pause.load(Ordering::Relaxed) {
+                    let paused = Instant::now();
+                    while controls.pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    *held += paused.elapsed();
                 }
             })
         });
@@ -630,7 +657,7 @@ fn advance(
         return Ok(End::Held(why));
     }
     finish(queue, id, &path)?;
-    Ok(End::Done)
+    Ok(End::Done { encoded })
 }
 
 fn finish(queue: &Queue, id: i64, path: &Path) -> Result<()> {

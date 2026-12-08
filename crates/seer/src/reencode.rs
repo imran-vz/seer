@@ -13,7 +13,9 @@
 //! Re-encode hands the ticked videos to the re-encode queue (`jobs`), and
 //! the table then shows the job: each file's progress and how it ended.
 //! Run in Background (or Escape) closes the sheet and leaves the job
-//! running. A sheet opened while a re-encode runs shows that one.
+//! running; the window keeps the sheet as it was, and View › Show
+//! Re-encode (or Show Videos in the activity popover) brings it back. A
+//! sheet opened while a re-encode runs shows that one.
 
 use crate::browser::folder_name;
 use crate::jobs::{Jobs, Kind as JobKind};
@@ -38,10 +40,14 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub enum ReencodeEvent {
     /// The person is finished with the sheet.
     Done,
+    /// Run in Background: the sheet goes, its job runs on, and the sheet
+    /// is kept as it is to be shown again.
+    Background,
     /// The rules were changed; they are remembered for next time.
     Options(Options),
 }
@@ -56,8 +62,12 @@ enum FileState {
     Encoding(u8),
     /// Swapped in; being read again.
     Reading,
-    /// Re-encoded, and this many bytes smaller.
-    Saved(u64),
+    /// Re-encoded: this many bytes smaller, in this long when the encode
+    /// was timed (not when an earlier run did it).
+    Saved {
+        bytes: u64,
+        took: Option<Duration>,
+    },
     /// Left as it was on purpose: it would not have come out smaller.
     NotSmaller,
     Failed(SharedString),
@@ -476,6 +486,14 @@ pub struct Reencode {
 
 impl EventEmitter<ReencodeEvent> for Reencode {}
 
+impl Drop for Reencode {
+    /// A sheet kept in the background is let go of when another takes its
+    /// place: its scan, if still going, stops.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Focusable for Reencode {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -519,6 +537,18 @@ impl Reencode {
         .detach();
         this.start_scan(cx);
         this
+    }
+
+    /// The folder whose videos the sheet lists.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Whether the re-encode the sheet shows is still running.
+    pub fn running(&self, cx: &App) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| Jobs::global(cx).read(cx).is_running(run.id))
     }
 
     /// Whether the job the sheet shows is running.
@@ -668,7 +698,7 @@ impl Reencode {
                         Stage::Waiting | Stage::Active => (FileState::Waiting, true),
                         Stage::Skipped => (FileState::NotSmaller, true),
                         Stage::Done => {
-                            reread.push(f);
+                            reread.push((f, item.took));
                             (FileState::Reading, true)
                         }
                         Stage::Failed(reason) => (FileState::Failed(reason.into()), true),
@@ -700,20 +730,20 @@ impl Reencode {
                     changed = true;
                 } else if !elsewhere && file.state == FileState::Elsewhere {
                     file.state = FileState::Reading;
-                    reread.push(f);
+                    reread.push((f, None));
                     changed = true;
                 }
             }
         }
-        for f in reread {
-            self.read_again(f, cx);
+        for (f, took) in reread {
+            self.read_again(f, took, cx);
         }
         changed
     }
 
     /// Reads file `f` afresh once it has been swapped in or let go of by
-    /// another job, and says what a re-encode saved.
-    fn read_again(&mut self, f: usize, cx: &mut Context<Self>) {
+    /// another job, and says what a re-encode saved and how long it took.
+    fn read_again(&mut self, f: usize, took: Option<Duration>, cx: &mut Context<Self>) {
         let path = self.files[f].path.clone();
         let before = self.files[f].size;
         let cache = Library::global(cx).read(cx).cache();
@@ -734,7 +764,10 @@ impl Reencode {
                 let file = &mut this.files[f];
                 file.read(size, probe, &options);
                 if reencoded && file.info.is_some() && size < before {
-                    file.state = FileState::Saved(before - size);
+                    file.state = FileState::Saved {
+                        bytes: before - size,
+                        took,
+                    };
                 }
                 this.rebuild_rows();
                 cx.notify();
@@ -969,8 +1002,13 @@ impl Reencode {
     }
 
     /// Closes the sheet. A re-encode that is running carries on in the
-    /// background, followed in the status bar.
+    /// background, followed in the status bar, and the sheet is kept as it
+    /// is, its scan still going, to be shown again.
     fn close(&mut self, cx: &mut Context<Self>) {
+        if self.running(cx) {
+            cx.emit(ReencodeEvent::Background);
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
         cx.emit(ReencodeEvent::Done);
     }
@@ -1339,9 +1377,18 @@ impl Reencode {
                 .text_color(t.secondary_label)
                 .child(format!("Encoding… {percent}%")),
             FileState::Reading => cell.text_color(t.secondary_label).child("Reading…"),
-            FileState::Saved(bytes) => cell
-                .text_color(t.green)
-                .child(format!("Saved {}", format::size(*bytes))),
+            FileState::Saved { bytes, took } => {
+                let saved = format::size(*bytes);
+                match took {
+                    Some(took) => {
+                        let took = format::took(took.as_secs());
+                        cell.text_color(t.green)
+                            .child(took.clone())
+                            .tip(format!("Re-encoded in {took}, saving {saved}."), None)
+                    }
+                    None => cell.text_color(t.green).child("Done"),
+                }
+            }
             FileState::NotSmaller => cell.text_color(t.secondary_label).child("Not smaller").tip(
                 "The new file would not have been smaller, so this one was left as it was.",
                 None,
@@ -1437,7 +1484,14 @@ impl Reencode {
         // The size it would come to, then the share of itself it would
         // lose; what it has come to, once it has been done.
         let after = match (&file.state, file.plan.and_then(|plan| plan.estimate)) {
-            (FileState::Saved(_), _) | (_, None) => div().into_any_element(),
+            (FileState::Saved { bytes, .. }, _) => div()
+                .id(("after", f))
+                .min_w_0()
+                .truncate()
+                .text_color(t.green)
+                .child(format!("Saved {}", format::size(*bytes)))
+                .into_any_element(),
+            (_, None) => div().into_any_element(),
             (_, Some(estimate)) => {
                 let ink = if chosen { t.label } else { t.secondary_label };
                 let share = match file.size {
@@ -1842,7 +1896,7 @@ impl Render for Reencode {
                 self.files
                     .iter()
                     .fold((0, 0), |(done, saved), file| match file.state {
-                        FileState::Saved(bytes) => (done + 1, saved + bytes),
+                        FileState::Saved { bytes, .. } => (done + 1, saved + bytes),
                         _ => (done, saved),
                     });
             let trash = platform::trash();

@@ -42,6 +42,7 @@ actions!(
         SortBySize,
         SortByModified,
         ShowActivity,
+        ShowReencode,
         // Go
         GoBack,
         GoForward,
@@ -117,6 +118,8 @@ pub enum Needs {
     Parent,
     /// A job is running or has a result to show.
     Activity,
+    /// A re-encode is running, or its sheet was sent to the background.
+    Reencode,
 }
 
 /// A command that shows a checkmark when its state is on.
@@ -161,6 +164,9 @@ pub struct Availability {
     /// A job is running or a retained receipt can be shown again
     /// (`Jobs::has_details`). False once the last receipt is dismissed.
     pub activity: bool,
+    /// A re-encode is running, or this window's Re-encode sheet was sent
+    /// to the background and can be brought back as it was.
+    pub reencode: bool,
     pub sidebar: bool,
     pub inspector: bool,
     pub hidden_files: bool,
@@ -182,6 +188,7 @@ impl Availability {
         forward: true,
         parent: true,
         activity: true,
+        reencode: true,
         sidebar: false,
         inspector: false,
         hidden_files: false,
@@ -202,6 +209,7 @@ impl Availability {
             Needs::Forward => self.forward,
             Needs::Parent => self.parent,
             Needs::Activity => self.activity,
+            Needs::Reencode => self.reencode,
         }
     }
 
@@ -375,6 +383,7 @@ pub fn command_menus() -> Vec<CommandMenu> {
             ),
             Entry::Separator,
             cmd!(ShowActivity, ShowActivity, N::Activity),
+            cmd!(ShowReencode, ShowReencode, N::Reencode),
         ],
     });
     menus.push(CommandMenu {

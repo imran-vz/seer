@@ -291,6 +291,8 @@ pub enum Command {
     MoveToLast,
     AnalyzeBitrate,
     ShowActivity,
+    /// Brings back the Re-encode sheet that was sent to the background.
+    ShowReencode,
     /// Shows the selected file at the size of the window, and closes it.
     QuickLook,
     /// Opens the "Main Menu" button's menu (Windows and GNOME).
@@ -354,6 +356,7 @@ pub fn label(command: Command) -> &'static str {
         MoveToLast => "Last Item",
         AnalyzeBitrate => "Analyse Bit Rate",
         ShowActivity => "Show Activity",
+        ShowReencode => "Show Re-encode",
         MainMenu => "Main Menu",
         ContextMenu => "Show Context Menu",
     }
@@ -477,6 +480,7 @@ pub fn keys(command: Command, os: Os) -> &'static [&'static str] {
         QuickLook => pick(mac, &["space", "cmd-y"], &["space"]),
         // Browsers' Downloads: Ctrl-J; ⇧⌘J is free in Finder.
         ShowActivity => pick(mac, &["shift-cmd-j"], &["ctrl-j"]),
+        ShowReencode => &[],
         // There is no Main Menu on the Mac: the menu bar has the commands.
         MainMenu => pick(mac, &[], &["f10"]),
         // GNOME and Windows: Shift+F10 or the Menu key on the focused item.

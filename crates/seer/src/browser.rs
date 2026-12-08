@@ -2192,7 +2192,7 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
             let id = job.id;
             let stopping = job.progress.cancelled();
             let detail = job.progress.detail();
-            let (pause, finish) = (jobs.clone(), jobs.clone());
+            let (pause, finish, show) = (jobs.clone(), jobs.clone(), jobs.clone());
             let jobs = jobs.clone();
             let header = div()
                 .flex()
@@ -2267,6 +2267,17 @@ fn activity_details(popover: OpenDetails, window: &mut Window, cx: &mut App) -> 
                                         jobs.set_finishing(id, !finishing, cx)
                                     })
                                 }),
+                            )
+                            // Back to the sheet, as it was left.
+                            .child(
+                                ui::Button::new(("show-reencode", id), "Show Videos")
+                                    .small()
+                                    .on_click(move |_, window, cx| {
+                                        show.update(cx, |jobs, cx| {
+                                            jobs.set_details_open(false, cx)
+                                        });
+                                        window.dispatch_action(Box::new(ShowReencode), cx);
+                                    }),
                             ),
                     )
                 });
@@ -2473,6 +2484,20 @@ fn job_row(index: usize, item: ItemStatus, in_hand: &str, t: &Theme, cx: &App) -
             t.secondary_label,
         ),
         Stage::Active => ("Working…".to_owned(), t.secondary_label),
+        // A re-encode says what it saved and how long it took.
+        Stage::Done
+            if item
+                .bytes_after
+                .is_some_and(|after| after < item.bytes_total) =>
+        {
+            let saved = item.bytes_total - item.bytes_after.unwrap_or_default();
+            let saved = format!("Saved {}", format::size(saved));
+            let text = match item.took {
+                Some(took) => format!("{saved} in {}", format::took(took.as_secs())),
+                None => saved,
+            };
+            (text, t.secondary_label)
+        }
         Stage::Done if item.bytes_total > 0 => (format::size(item.bytes_total), t.secondary_label),
         Stage::Done => ("Done".to_owned(), t.secondary_label),
         Stage::Skipped => ("Already there".to_owned(), t.secondary_label),

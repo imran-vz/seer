@@ -86,6 +86,22 @@ pub fn about(seconds: u64) -> String {
     }
 }
 
+/// A length of time that has been measured, in words: "45 sec", "38 min",
+/// "1 hour 12 min", "3 hours". Under a minute in seconds, otherwise in
+/// whole minutes.
+pub fn took(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{seconds} sec");
+    }
+    let minutes = (seconds + 30) / 60;
+    let (hours, rest) = (minutes / 60, minutes % 60);
+    match (hours, rest) {
+        (0, rest) => format!("{rest} min"),
+        (hours, 0) => count(hours as usize, "hour"),
+        (hours, rest) => format!("{} {rest} min", count(hours as usize, "hour")),
+    }
+}
+
 /// A point on a timeline: seconds with tenths when the span is under a
 /// minute, otherwise a clock time.
 pub fn timestamp(seconds: f64, span: f64) -> String {
@@ -292,6 +308,16 @@ mod tests {
         assert_eq!(about(80 * 60 + 70), "about 1 hour 20 min");
         assert_eq!(about(18 * 3600 + 1500), "about 18 hours");
         assert_eq!(about(2 * 3600 - 60), "about 2 hours");
+    }
+
+    #[test]
+    fn measured_times_are_said_exactly() {
+        assert_eq!(took(45), "45 sec");
+        assert_eq!(took(60), "1 min");
+        assert_eq!(took(38 * 60 + 20), "38 min");
+        assert_eq!(took(3600), "1 hour");
+        assert_eq!(took(72 * 60 + 10), "1 hour 12 min");
+        assert_eq!(took(3 * 3600 + 20), "3 hours");
     }
 
     #[test]

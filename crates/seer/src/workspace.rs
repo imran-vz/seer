@@ -235,6 +235,9 @@ pub struct Workspace {
     clean_up_options: seer_core::cleanup::Options,
     /// Re-encode, while its sheet is open.
     reencode: Option<Entity<ReencodeSheet>>,
+    /// The Re-encode sheet last sent to the background with its job
+    /// running, kept as it was so Show Re-encode brings it back.
+    parked_reencode: Option<Entity<ReencodeSheet>>,
     /// The rules Re-encode was last given; saved, and handed to the next.
     reencode_options: seer_core::reencode::Options,
     /// Quick Look, while it is open.
@@ -496,6 +499,7 @@ impl Workspace {
             cleanup: None,
             clean_up_options: saved.clean_up,
             reencode: None,
+            parked_reencode: None,
             reencode_options: saved.reencode,
             preview: None,
             devices,
@@ -593,6 +597,8 @@ impl Workspace {
             // Exactly what the activity popover can show: a running job
             // or a receipt nobody has dismissed.
             activity: Jobs::global(cx).read(cx).has_details(),
+            reencode: self.parked_reencode.is_some()
+                || Jobs::global(cx).read(cx).reencoding().is_some(),
             sidebar: panes.sidebar.is_some() || self.places_overlay,
             inspector: panes.inspector.is_some(),
             hidden_files: browser.show_hidden(),
@@ -946,9 +952,20 @@ impl Workspace {
 
     /// Opens Re-encode for everything under this folder: its videos in one
     /// table, with what encoding each again would save. A re-encode that
-    /// is running is shown, whichever folder started it.
+    /// is running is shown, whichever folder started it; the sheet that
+    /// started it, sent to the background from this folder, comes back as
+    /// it was.
     fn open_reencode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
+            return;
+        }
+        let dir = self.browser.read(cx).dir().to_owned();
+        let parked_here = self
+            .parked_reencode
+            .as_ref()
+            .is_some_and(|sheet| sheet.read(cx).root() == dir && sheet.read(cx).running(cx));
+        if parked_here {
+            self.show_reencode(window, cx);
             return;
         }
         if let Some(notice) = self.clean_up.reencode_notice() {
@@ -956,7 +973,40 @@ impl Workspace {
                 .update(cx, |browser, cx| browser.say(notice, cx));
             return;
         }
-        let root = self.browser.read(cx).dir().to_owned();
+        self.present_reencode(dir, window, cx);
+    }
+
+    /// Show Re-encode: brings back the sheet that was sent to the
+    /// background, as it was. With none, opens one on the folder that
+    /// holds every video the running re-encode has.
+    fn show_reencode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return;
+        }
+        if let Some(sheet) = self.parked_reencode.take() {
+            self.close_places(false, window, cx);
+            self.remember_focus(window, cx);
+            sheet.read(cx).focus_handle(cx).focus(window, cx);
+            self.reencode = Some(sheet);
+            cx.notify();
+            return;
+        }
+        let root = Jobs::global(cx)
+            .read(cx)
+            .reencoding()
+            .and_then(|job| common_folder(&job.files));
+        match root {
+            Some(root) => self.present_reencode(root, window, cx),
+            None => self.browser.update(cx, |browser, cx| {
+                browser.say("No re-encode is running.", cx)
+            }),
+        }
+    }
+
+    /// Opens a new Re-encode sheet on `root`, in place of any kept in the
+    /// background.
+    fn present_reencode(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.parked_reencode = None;
         self.close_places(false, window, cx);
         self.remember_focus(window, cx);
         let options = self.reencode_options;
@@ -964,9 +1014,15 @@ impl Workspace {
         cx.subscribe_in(
             &sheet,
             window,
-            |this, _, event: &ReencodeEvent, window, cx| match event {
+            |this, sheet, event: &ReencodeEvent, window, cx| match event {
                 ReencodeEvent::Done => {
                     this.reencode = None;
+                    this.restore_focus(window, cx);
+                    cx.notify();
+                }
+                ReencodeEvent::Background => {
+                    this.reencode = None;
+                    this.parked_reencode = Some(sheet.clone());
                     this.restore_focus(window, cx);
                     cx.notify();
                 }
@@ -2002,6 +2058,13 @@ impl Render for Workspace {
             .when(can.allows(Needs::Items), |this| {
                 this.on_action(cx.listener(|this, _: &Find, window, cx| this.find(window, cx)))
             })
+            .when(can.allows(Needs::Reencode), |this| {
+                this.on_action(
+                    cx.listener(|this, _: &ShowReencode, window, cx| {
+                        this.show_reencode(window, cx)
+                    }),
+                )
+            })
             .when(can.allows(Needs::Activity), |this| {
                 this.on_action(
                     cx.listener(|this, _: &ShowActivity, window, cx| {
@@ -2144,6 +2207,19 @@ fn nothing_listed(unreadable: bool, listing: Option<&[Entry]>) -> Option<bool> {
 }
 
 /// The search field's placeholder, which says what it searches.
+/// The deepest folder that holds every one of `files`. `None` for none.
+fn common_folder(files: &[PathBuf]) -> Option<PathBuf> {
+    let mut common = files.first()?.parent()?.to_owned();
+    for file in &files[1..] {
+        while !file.starts_with(&common) {
+            if !common.pop() {
+                return None;
+            }
+        }
+    }
+    Some(common)
+}
+
 fn search_placeholder(dir: &Path) -> String {
     format!("Search {}", folder_name(dir))
 }
@@ -2284,11 +2360,38 @@ fn locations() -> Vec<Place> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
-    use super::{fit, folder_name, platform, trail};
+    use super::{common_folder, fit, folder_name, platform, trail};
     use crate::browser::{list_comfort, list_essential};
     use crate::theme::size;
     use gpui_kit::{Pixels, px};
     use std::path::Path;
+
+    #[test]
+    fn a_reencode_is_shown_from_the_folder_holding_all_its_videos() {
+        let files = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(common_folder(&[]), None);
+        assert_eq!(
+            common_folder(&files(&["/Series/Show/S01/a.mkv"])),
+            Some("/Series/Show/S01".into())
+        );
+        assert_eq!(
+            common_folder(&files(&[
+                "/Series/Show/S01/a.mkv",
+                "/Series/Show/S02/b.mkv",
+                "/Series/Show/c.mkv",
+            ])),
+            Some("/Series/Show".into())
+        );
+        assert_eq!(
+            common_folder(&files(&["/Volumes/Backup/a.mkv", "/Users/me/b.mkv"])),
+            Some("/".into())
+        );
+    }
 
     const SIDEBAR: (Pixels, Pixels) = (px(200.), px(174.));
     const INSPECTOR: (Pixels, Pixels) = (px(300.), px(260.));

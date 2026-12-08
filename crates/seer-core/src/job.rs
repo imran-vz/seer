@@ -10,6 +10,7 @@ use crate::mtp::{lock, name_of};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Shared with the UI: how far a job is, and the way to stop it.
 #[derive(Default)]
@@ -54,6 +55,11 @@ pub struct ItemStatus {
     /// Files in it; one for a file.
     pub files: u64,
     pub stage: Stage,
+    /// Once done, how long its work took, where the work measures it.
+    pub took: Option<Duration>,
+    /// Once done, its size afterwards, where the work changes it (a
+    /// re-encode).
+    pub bytes_after: Option<u64>,
 }
 
 /// Where a job is right now, for showing to the user.
@@ -140,6 +146,8 @@ impl Progress {
                 bytes_total: 0,
                 files: 0,
                 stage: Stage::Waiting,
+                took: None,
+                bytes_after: None,
             })
             .collect();
     }
@@ -166,6 +174,15 @@ impl Progress {
                 item.bytes_done = item.bytes_total;
             }
             item.stage = stage;
+        }
+    }
+
+    /// Says what the item at `index` came to once done: how long its work
+    /// took, and its size afterwards, where the work knows them.
+    pub fn result(&self, index: usize, took: Option<Duration>, bytes_after: Option<u64>) {
+        if let Some(item) = self.state().items.get_mut(index) {
+            item.took = took;
+            item.bytes_after = bytes_after;
         }
     }
 

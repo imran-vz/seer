@@ -164,6 +164,7 @@ fn bind_keys(cx: &mut App) {
     bind!(C::CleanUp, CleanUp, None);
     bind!(C::Reencode, Reencode, None);
     bind!(C::ShowActivity, ShowActivity, None);
+    bind!(C::ShowReencode, ShowReencode, None);
     bind!(C::ContextMenu, ShowContextMenu, None);
     bind!(C::Copy, Copy, list);
     bind!(C::Paste, Paste, list);
