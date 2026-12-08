@@ -331,11 +331,26 @@ fn modified(meta: &std::fs::Metadata) -> i64 {
 
 /// Removes the new file an entry had so far, wherever it is.
 fn discard(entry: &Entry) {
+    if let Some(path) = entry.location() {
+        let partial = partial_path(&path);
+        // A swap cut short after the original went to the Trash: the new
+        // file, checked whole, is the only one left where the original
+        // was. It is put in place, and kept under its own name if it
+        // can't be; never removed.
+        let whole = std::fs::metadata(&partial).is_ok_and(|meta| meta.len() > 0);
+        if entry.stage == Stage::Swapping && whole && !path.exists() {
+            if let Err(e) = std::fs::rename(&partial, &path) {
+                log::warn!(
+                    "re-encode queue: could not put {} in place: {e}",
+                    partial.display()
+                );
+            }
+            return;
+        }
+        std::fs::remove_file(partial).ok();
+    }
     if let Some(work) = &entry.work {
         std::fs::remove_file(work).ok();
-    }
-    if let Some(path) = entry.location() {
-        std::fs::remove_file(partial_path(&path)).ok();
     }
 }
 
@@ -960,6 +975,37 @@ mod tests {
         assert_eq!(outcome.done, 0);
         assert!(outcome.failed[0].1.contains("Neither"), "{outcome:?}");
         assert_eq!(f.now().stage, Stage::Failed);
+    }
+
+    #[test]
+    fn forgetting_a_swap_cut_short_puts_the_new_file_in_place() {
+        // The original is in the Trash: the new file is the only one
+        // left where it was, so it is put there, not removed.
+        let f = fixture();
+        std::fs::write(f.partial(), "the new film").unwrap();
+        std::fs::remove_file(&f.original).unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        f.queue.forget(f.entry.id).unwrap();
+        assert_eq!(std::fs::read(&f.original).unwrap(), b"the new film");
+        assert!(!f.partial().exists());
+        assert!(f.queue.entry(f.entry.id).unwrap().is_none());
+
+        // The swap had not begun: the original stays and the new file goes.
+        let f = fixture();
+        std::fs::write(f.partial(), "the new film").unwrap();
+        f.left_at(Stage::Swapping, Some(&f.partial()), false);
+        f.queue.forget(f.entry.id).unwrap();
+        assert_eq!(std::fs::read(&f.original).unwrap().len(), 4000);
+        assert!(!f.partial().exists());
+
+        // An encode cut short is never put in place, original or not.
+        let f = fixture();
+        std::fs::write(f.partial(), "half a film").unwrap();
+        std::fs::remove_file(&f.original).unwrap();
+        f.left_at(Stage::Encoding, Some(&f.partial()), false);
+        f.queue.forget(f.entry.id).unwrap();
+        assert!(!f.original.exists());
+        assert!(!f.partial().exists());
     }
 
     #[test]
