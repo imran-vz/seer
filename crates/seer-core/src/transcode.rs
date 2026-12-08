@@ -101,6 +101,24 @@ fn software_quality(quality: Quality) -> &'static str {
 /// 1080p on a recent Mac.
 const SOFTWARE_PRESET: &str = "6";
 
+/// The most seconds between VideoToolbox's key frames. Left to FFmpeg's
+/// default it puts one every 12 frames, half a second, which on 1080p
+/// television cost about a fifth of the file for no gain in the picture.
+/// SVT-AV1 chooses its own spacing, about this long, and is left to it.
+///
+/// B-frames stay off: on the same episodes they made Balanced files
+/// larger and Higher ones smaller, by a few percent either way.
+const KEY_FRAME_SECONDS: f64 = 5.;
+
+/// The most frames between key frames for a video at `rate` frames a
+/// second, or at [`crate::reencode::USUAL_FRAME_RATE`] when it gives none.
+fn key_frame_interval(rate: Option<f64>) -> u32 {
+    let rate = rate
+        .filter(|rate| rate.is_finite() && *rate > 0.)
+        .unwrap_or(crate::reencode::USUAL_FRAME_RATE);
+    (rate * KEY_FRAME_SECONDS).round().max(1.) as u32
+}
+
 /// One file's re-encode: which stream, to what size, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
@@ -345,8 +363,12 @@ fn open_encoder(
     // are unevenly spaced stays in step with its sound.
     encoder.set_time_base(video.time_base());
     let rate = video.avg_frame_rate();
-    if rate.numerator() > 0 && rate.denominator() > 0 {
+    let known = rate.numerator() > 0 && rate.denominator() > 0;
+    if known {
         encoder.set_frame_rate(Some(rate));
+    }
+    if kind == Encoder::Fast {
+        encoder.set_gop(key_frame_interval(known.then(|| f64::from(rate))));
     }
     let mut options = ff::Dictionary::new();
     // SAFETY: the stream's parameters are valid while `video` is; the
@@ -658,6 +680,16 @@ mod tests {
         for key in ["title", "language", "DURATION", "BPSX", "handler_name"] {
             assert!(!is_statistic(key), "{key}");
         }
+    }
+
+    #[test]
+    fn key_frames_come_every_few_seconds_whatever_the_rate() {
+        assert_eq!(key_frame_interval(Some(24000. / 1001.)), 120);
+        assert_eq!(key_frame_interval(Some(60.)), 300);
+        // A video that gives no rate, or a nonsense one, is taken as 24.
+        assert_eq!(key_frame_interval(None), 120);
+        assert_eq!(key_frame_interval(Some(0.)), 120);
+        assert_eq!(key_frame_interval(Some(f64::NAN)), 120);
     }
 
     #[test]

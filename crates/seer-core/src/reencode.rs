@@ -179,7 +179,7 @@ fn speed(encoder: Encoder) -> f64 {
 }
 
 /// The frame rate assumed for a video that does not give its own.
-const USUAL_FRAME_RATE: f64 = 24.;
+pub(crate) const USUAL_FRAME_RATE: f64 = 24.;
 
 /// Works out what `options` would do to the file `info` describes, which
 /// is `size` bytes long.
