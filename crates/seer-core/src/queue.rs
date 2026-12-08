@@ -20,10 +20,11 @@ use crate::bitrate::Cancelled;
 use crate::job::{self, ItemStatus, Outcome, Progress};
 use crate::priority;
 use crate::remux::partial_path;
-use crate::transcode::{self, NotSmaller, Recipe};
+use crate::transcode::{self, Encoder, NotSmaller, Recipe};
 use crate::volume::{self, Volume};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -328,18 +329,28 @@ impl Queue {
         Ok(())
     }
 
-    /// How the encodes done so far kept to their estimates, over every
-    /// entry that has both: what a run goes by until its own first file
-    /// is done.
-    pub fn pace(&self) -> Pace {
-        self.entries()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|entry| Some((entry.took?, entry.estimate?)))
-            .fold(Pace::default(), |pace, (took, estimate)| Pace {
-                taken: pace.taken + took as f64,
-                expected: pace.expected + estimate as f64,
-            })
+    /// How the encodes done lately kept to their estimates, for each
+    /// encoder: over its last [`RECENT`] entries that have both, so it
+    /// follows the computer as it is now. What estimates are scaled by,
+    /// and what a run goes by until its own first file is done.
+    pub fn paces(&self) -> HashMap<Encoder, Pace> {
+        let mut paces: HashMap<Encoder, (Pace, usize)> = HashMap::new();
+        let entries = self.entries().unwrap_or_default();
+        for entry in entries.iter().rev() {
+            let (Some(took), Some(estimate)) = (entry.took, entry.estimate) else {
+                continue;
+            };
+            let (pace, count) = paces.entry(entry.recipe.encoder).or_default();
+            if *count < RECENT {
+                pace.taken += took as f64;
+                pace.expected += estimate as f64;
+                *count += 1;
+            }
+        }
+        paces
+            .into_iter()
+            .map(|(encoder, (pace, _))| (encoder, pace))
+            .collect()
     }
 
     /// Puts entry `id` back to waiting, with no new file.
@@ -425,12 +436,24 @@ const SLACK: u64 = 64 * 1024 * 1024;
 /// file being brought back.
 const ENCODE_SHARE: f64 = 0.97;
 
+/// How many of an encoder's latest timed files its pace goes by.
+pub const RECENT: usize = 20;
+
 /// Time taken against time expected, in seconds, over encodes that are
 /// done: how far off the estimates run on this computer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pace {
     pub taken: f64,
     pub expected: f64,
+}
+
+impl Pace {
+    /// What an estimate is multiplied by to come out as the encodes have
+    /// been taking: `None` with nothing to go by. Kept within ten times
+    /// either way, so one odd file cannot throw every estimate off.
+    pub fn ratio(&self) -> Option<f64> {
+        (self.expected > 0.).then(|| (self.taken / self.expected).clamp(0.1, 10.))
+    }
 }
 
 /// About how long a run has left, from its items as `run` reports them:
@@ -450,10 +473,7 @@ pub fn time_left(items: &[ItemStatus], before: Pace, in_hand_only: bool) -> Opti
             expected: pace.expected + expected,
         });
     let pace = if now.expected > 0. { now } else { before };
-    let ratio = match pace.expected > 0. {
-        true => pace.taken / pace.expected,
-        false => 1.,
-    };
+    let ratio = pace.ratio().unwrap_or(1.);
     let mean = |values: Vec<f64>| {
         (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
     };
@@ -1336,11 +1356,45 @@ mod tests {
         queue.set_took(entry.id, 300).unwrap();
         queue.set(entry.id, Stage::Done, None).unwrap();
         assert_eq!(
-            queue.pace(),
-            Pace {
+            queue.paces().get(&RECIPE.encoder),
+            Some(&Pace {
                 taken: 300.,
                 expected: 600.
-            }
+            })
         );
+    }
+
+    #[test]
+    fn the_pace_follows_each_encoders_latest_files() {
+        let queue = Queue::in_memory().unwrap();
+        let add = |encoder: Encoder, took: u64, estimate: u64| {
+            let recipe = serde_json::to_string(&Recipe { encoder, ..RECIPE }).unwrap();
+            queue
+                .db()
+                .execute(
+                    "INSERT INTO queue (volume, volume_name, path, recipe, size, modified,
+                                        stage, estimate, took)
+                     VALUES ('v', 'Backup', 'a.mkv', ?1, 10, 0, 'done', ?2, ?3)",
+                    params![recipe, estimate as i64, took as i64],
+                )
+                .unwrap();
+        };
+        // Long ago the fast encoder ran slow; lately, at half its estimate.
+        for _ in 0..5 {
+            add(Encoder::Fast, 1000, 100);
+        }
+        for _ in 0..RECENT {
+            add(Encoder::Fast, 50, 100);
+        }
+        add(Encoder::Smallest, 300, 100);
+        let paces = queue.paces();
+        assert_eq!(paces[&Encoder::Fast].ratio(), Some(0.5));
+        assert_eq!(paces[&Encoder::Smallest].ratio(), Some(3.));
+        assert_eq!(Pace::default().ratio(), None);
+        let wild = Pace {
+            taken: 1000.,
+            expected: 1.,
+        };
+        assert_eq!(wild.ratio(), Some(10.));
     }
 }

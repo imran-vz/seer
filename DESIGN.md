@@ -713,7 +713,12 @@ All in `ui.rs`; see its doc comments for signatures.
   the queue, and after every file is done the rest are scaled by how
   long the files this run has done really took against their estimates
   (until then, by earlier runs'). The status bar says it too:
-  "Re-encoding 321 videos · 4% · about 25 hours left". Run in Background hides
+  "Re-encoding 321 videos · 4% · about 25 hours left". **Estimates
+  learn.** Each file's real time is kept beside its estimate, and every
+  estimate Re-encode shows (each row's Time, the footer's total) is
+  scaled by how the chosen encoder's last 20 timed files kept to theirs,
+  read again after every file. The speeds measured on an M4 Mac mini
+  are only where it starts. Run in Background hides
   the sheet but keeps it as it was (rules, filters, ticks, sort, scroll):
   View › Show Re-encode, Show Videos in the activity popover, or
   Re-encode again in the same folder while the job runs brings it back.

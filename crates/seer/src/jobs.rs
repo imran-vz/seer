@@ -36,7 +36,7 @@ use seer_core::job::{ItemStatus, Outcome, Progress, Stage};
 use seer_core::queue::{self, Controls, Queue, Workplace};
 use seer_core::reencode;
 use seer_core::remux::{self, Edits};
-use seer_core::transcode::Recipe;
+use seer_core::transcode::{Encoder, Recipe};
 use seer_core::transfer::{self, Mode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -431,6 +431,13 @@ pub struct Jobs {
     /// on a re-encode and have not stopped it. What a returning disk
     /// brings back is then taken up without asking.
     carrying_on: bool,
+    /// How each encoder's latest files kept to their estimates, read from
+    /// the queue at launch and again as each file is done: what Re-encode's
+    /// estimates are scaled by ([`Jobs::learned`]).
+    paces: HashMap<Encoder, queue::Pace>,
+    /// The file the running re-encode had in hand when last looked at, to
+    /// read the paces again once it moves on.
+    in_hand: Option<(usize, Option<usize>)>,
 }
 
 struct GlobalJobs(Entity<Jobs>);
@@ -461,8 +468,55 @@ impl Jobs {
             },
             queueing: false,
             carrying_on: false,
+            paces: HashMap::new(),
+            in_hand: None,
         });
+        jobs.update(cx, |jobs, cx| jobs.read_paces(cx));
         cx.set_global(GlobalJobs(jobs));
+    }
+
+    /// What an estimate of how long `encoder` takes is multiplied by to
+    /// come out as encodes on this computer have lately been taking: 1
+    /// until one has been timed.
+    pub fn learned(&self, encoder: Encoder) -> f64 {
+        self.paces
+            .get(&encoder)
+            .and_then(queue::Pace::ratio)
+            .unwrap_or(1.)
+    }
+
+    /// Reads from the queue how each encoder's latest files kept to their
+    /// estimates.
+    fn read_paces(&mut self, cx: &mut Context<Self>) {
+        let Some(queue) = self.queue.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let paces = cx.background_spawn(async move { queue.paces() }).await;
+            this.update(cx, |this, cx| {
+                if this.paces != paces {
+                    this.paces = paces;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the paces again once the running re-encode has moved on from
+    /// the file it had in hand: that file's time is in the queue by then.
+    fn follow_pace(&mut self, cx: &mut Context<Self>) {
+        let now = self
+            .reencoding()
+            .map(|job| (job.id, job.progress.detail().active));
+        if now != self.in_hand {
+            let moved_on = self.in_hand.is_some();
+            self.in_hand = now;
+            if moved_on {
+                self.read_paces(cx);
+            }
+        }
     }
 
     pub fn global(cx: &App) -> Entity<Jobs> {
@@ -724,10 +778,18 @@ impl Jobs {
                         .into_iter()
                         .map(|entry| {
                             let path = entry.location().unwrap_or_else(|| entry.path.clone());
-                            (entry.id, path)
+                            ((entry.id, path), entry.recipe.encoder)
                         })
                         .collect::<Vec<_>>();
-                    (entries, found.pace())
+                    // Until its own first file is done, the run goes by
+                    // how the encoder of its first file has been doing.
+                    let encoder = entries.first().map(|(_, encoder)| *encoder);
+                    let pace = encoder
+                        .and_then(|encoder| found.paces().remove(&encoder))
+                        .unwrap_or_default();
+                    let entries: Vec<(i64, PathBuf)> =
+                        entries.into_iter().map(|(entry, _)| entry).collect();
+                    (entries, pace)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -986,6 +1048,9 @@ impl Jobs {
                 self.launch(next, cx);
             }
         }
+        if job.encode.is_some() {
+            self.read_paces(cx);
+        }
         cx.emit(JobsEvent::Finished);
         if self.quitting && self.running.is_empty() {
             log::info!("quit: every job has stopped");
@@ -1121,6 +1186,7 @@ impl Jobs {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let running = this.update(cx, |this, cx| {
+                    this.follow_pace(cx);
                     cx.notify();
                     this.ticking = !this.running.is_empty();
                     this.ticking

@@ -483,6 +483,9 @@ pub struct Reencode {
     /// Room in the working folder beyond its reserve, measured with the
     /// scan. `None` until then.
     room: Option<u64>,
+    /// What the estimates of how long an encode takes are multiplied by:
+    /// how the chosen encoder's latest files kept to theirs (`Jobs::learned`).
+    speed: f64,
     /// Re-encode was pressed, and the job has not appeared yet.
     asked: bool,
     run: Option<Run>,
@@ -528,6 +531,7 @@ impl Reencode {
             deep: false,
             scanning: true,
             room: None,
+            speed: Jobs::global(cx).read(cx).learned(options.encoder),
             asked: false,
             run: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -538,7 +542,8 @@ impl Reencode {
         // Jobs report several times a second while any runs; the sheet is
         // drawn again only when something it shows has changed.
         cx.observe(&Jobs::global(cx), |this, _, cx| {
-            if this.sync(cx) {
+            let relearned = this.relearn(cx);
+            if this.sync(cx) || relearned {
                 cx.notify();
             }
         })
@@ -619,6 +624,21 @@ impl Reencode {
         cx.notify();
     }
 
+    /// Takes up what the encodes done lately say of how long the chosen
+    /// encoder takes. Says whether that changed.
+    fn relearn(&mut self, cx: &App) -> bool {
+        let speed = Jobs::global(cx).read(cx).learned(self.options.encoder);
+        let changed = speed != self.speed;
+        self.speed = speed;
+        changed
+    }
+
+    /// About how long the encode `estimate` is of would take: the estimate
+    /// as the encodes done lately have been keeping to theirs.
+    fn seconds(&self, estimate: reencode::Estimate) -> u64 {
+        (estimate.seconds as f64 * self.speed).round() as u64
+    }
+
     /// What Re-encode would do now: the ticked videos, listed or not.
     fn totals(&self) -> Totals {
         let mut totals = Totals::default();
@@ -628,7 +648,7 @@ impl Reencode {
             match file.plan.and_then(|plan| plan.estimate) {
                 Some(estimate) => {
                     totals.saved += estimate.saved;
-                    totals.seconds += estimate.seconds;
+                    totals.seconds += self.seconds(estimate);
                 }
                 None => totals.unknown += 1,
             }
@@ -957,6 +977,7 @@ impl Reencode {
                 file.plan = Some(reencode::plan(info, file.size, &options));
             }
         }
+        self.relearn(cx);
         self.resort();
         cx.emit(ReencodeEvent::Options(options));
         cx.notify();
@@ -1441,7 +1462,10 @@ impl Reencode {
                         .tip(skip_reason(skip), None),
                     (_, Some(estimate)) => cell
                         .when(!chosen, |this| this.text_color(t.secondary_label))
-                        .child(format::about(estimate.seconds)),
+                        .child(format::about(self.seconds(estimate)))
+                        .when(self.speed != 1., |this| {
+                            this.tip("Going by how long recent encodes took.", None)
+                        }),
                     (_, None) => cell,
                 }
             }
