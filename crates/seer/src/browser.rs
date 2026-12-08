@@ -1996,7 +1996,15 @@ fn activity(cx: &App) -> Option<(Activity, Unresolved)> {
                 running.iter().map(|t| t.progress.fraction()).sum::<f32>() / running.len() as f32;
             let label = match running {
                 [only] if only.progress.cancelled() => "Stopping…".to_owned(),
-                [only] => format!("{} · {}", only.action, format::percent(fraction)),
+                [only] => match only.time_left() {
+                    Some(left) => format!(
+                        "{} · {} · {} left",
+                        only.action,
+                        format::percent(fraction),
+                        format::about(left.as_secs())
+                    ),
+                    None => format!("{} · {}", only.action, format::percent(fraction)),
+                },
                 many => format!(
                     "{} · {}",
                     format::count(many.len(), "job"),

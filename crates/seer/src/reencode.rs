@@ -1862,19 +1862,31 @@ impl Render for Reencode {
             let left = left
                 .map(|left| format!(" · {} left", format::about(left.as_secs())))
                 .unwrap_or_default();
+            let fraction = run.progress.fraction();
+            let done = format::percent(fraction);
             let note = match (stopping, paused) {
                 (true, _) => "Stopping… The file in hand is left as it was.".to_owned(),
                 (false, true) => format!(
-                    "Paused at file {} of {total}. The computer may sleep.",
+                    "Paused at file {} of {total} · {done}. The computer may sleep.",
                     at.min(total)
                 ),
                 (false, false) => format!(
-                    "Encoding file {} of {total}{left}. It carries on if you close this.",
+                    "Encoding file {} of {total} · {done}{left}. It carries on if you close this.",
                     at.min(total)
                 ),
             };
+            // The whole job's bar over what it is doing and how long is
+            // left, which follows how long the files done really took.
             sheet
-                .note(div().font_features(theme::tabular()).child(note))
+                .note(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(size::GAP_SMALL)
+                        .font_features(theme::tabular())
+                        .child(ui::progress_bar(fraction, cx))
+                        .child(div().truncate().child(note)),
+                )
                 .button(
                     ui::Button::new("pause-reencode", if paused { "Resume" } else { "Pause" })
                         .disabled(stopping)

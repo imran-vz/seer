@@ -25,7 +25,7 @@
 
 use crate::browser::folder_name;
 use crate::devices::Devices;
-use crate::library::Library;
+use crate::library::{Library, Probe, probe_one};
 use crate::platform;
 use crate::theme::motion;
 use gpui_kit::{
@@ -34,6 +34,7 @@ use gpui_kit::{
 use seer_core::format;
 use seer_core::job::{ItemStatus, Outcome, Progress, Stage};
 use seer_core::queue::{self, Controls, Queue, Workplace};
+use seer_core::reencode;
 use seer_core::remux::{self, Edits};
 use seer_core::transcode::Recipe;
 use seer_core::transfer::{self, Mode};
@@ -263,6 +264,9 @@ struct Encode {
     controls: Arc<Controls>,
     /// Bytes its finished files came out smaller by, set as it ends.
     saved: Arc<AtomicU64>,
+    /// How earlier encodes kept to their estimates: what its time left
+    /// goes by until its own first file is done.
+    pace: queue::Pace,
     /// Keeps the computer awake while it runs.
     _awake: Option<platform::Awake>,
 }
@@ -297,9 +301,20 @@ impl Job {
             .is_some_and(|encode| encode.controls.finish_current.load(Ordering::Relaxed))
     }
 
-    /// About how long is left, from how far it has got in the time it has
-    /// had. `None` until enough is done to go by, and while it is paused.
+    /// About how long is left. A re-encode goes by each file's estimate,
+    /// scaled after every file by how long the files done really took;
+    /// other jobs by how far they have got in the time they have had.
+    /// `None` until enough is done to go by, and while it is paused.
     pub fn time_left(&self) -> Option<Duration> {
+        if self.paused() || self.queued {
+            return None;
+        }
+        if let Some(encode) = &self.encode {
+            let items = self.progress.items(0, usize::MAX);
+            if let Some(left) = queue::time_left(&items, encode.pace, self.finishing()) {
+                return Some(left);
+            }
+        }
         let fraction = f64::from(self.progress.fraction());
         let elapsed = self.started?.elapsed();
         if self.paused() || fraction < TIME_LEFT_FROM || elapsed < TIME_LEFT_AFTER {
@@ -673,9 +688,10 @@ impl Jobs {
         self.queueing = true;
         self.carrying_on = true;
         cx.notify();
+        let cache = Library::global(cx).read(cx).cache();
         cx.spawn(async move |this, cx| {
             let found = queue.clone();
-            let entries = cx
+            let (entries, pace) = cx
                 .background_spawn(async move {
                     for (path, recipe) in &files {
                         if let Err(e) = found.add(path, recipe) {
@@ -683,24 +699,41 @@ impl Jobs {
                         }
                     }
                     let mut entries = found.unfinished().unwrap_or_default();
+                    // Each file's estimate, for the time left, worked out
+                    // once from what is known of it (Re-encode has just
+                    // read it, so it comes from the cache).
+                    for entry in entries.iter().filter(|entry| entry.estimate.is_none()) {
+                        let Some(path) = entry.location() else {
+                            continue;
+                        };
+                        let Probe::Ready(info) = probe_one(&path, cache.as_deref()) else {
+                            continue;
+                        };
+                        if let Some(seconds) = reencode::encode_seconds(&info, &entry.recipe)
+                            && let Err(e) = found.set_estimate(entry.id, seconds)
+                        {
+                            log::warn!("re-encode queue: {}: {e:#}", path.display());
+                        }
+                    }
                     // A file whose disk is away has nothing to be done to
                     // it; a job of nothing else would only say so.
                     if entries.iter().all(|entry| entry.location().is_none()) {
                         entries.clear();
                     }
-                    entries
+                    let entries = entries
                         .into_iter()
                         .map(|entry| {
                             let path = entry.location().unwrap_or_else(|| entry.path.clone());
                             (entry.id, path)
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    (entries, found.pace())
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.queueing = false;
                 if !entries.is_empty() && !this.quitting {
-                    this.start_reencode(queue, entries, cx);
+                    this.start_reencode(queue, entries, pace, cx);
                 }
                 cx.notify();
             })
@@ -715,6 +748,7 @@ impl Jobs {
         &mut self,
         queue: Arc<Queue>,
         entries: Vec<(i64, PathBuf)>,
+        pace: queue::Pace,
         cx: &mut Context<Self>,
     ) {
         let (ids, paths): (Vec<i64>, Vec<PathBuf>) = entries.into_iter().unzip();
@@ -746,6 +780,7 @@ impl Jobs {
             job.encode = Some(Encode {
                 controls,
                 saved,
+                pace,
                 _awake: platform::keep_awake("Re-encoding videos"),
             });
         }

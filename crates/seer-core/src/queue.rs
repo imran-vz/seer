@@ -17,7 +17,7 @@
 //! its disk is away it waits, and nothing is lost.
 
 use crate::bitrate::Cancelled;
-use crate::job::{self, Outcome, Progress};
+use crate::job::{self, ItemStatus, Outcome, Progress};
 use crate::priority;
 use crate::remux::partial_path;
 use crate::transcode::{self, NotSmaller, Recipe};
@@ -108,6 +108,10 @@ pub struct Entry {
     pub new_size: Option<u64>,
     /// Why it was skipped or failed, or what it is waiting for.
     pub note: Option<String>,
+    /// About how many seconds its encode should take, once worked out.
+    pub estimate: Option<u64>,
+    /// How many seconds its encode took, once done in one go.
+    pub took: Option<u64>,
 }
 
 impl Entry {
@@ -128,7 +132,7 @@ pub struct Queue {
 }
 
 const COLUMNS: &str = "id, volume, volume_name, path, recipe, size, modified, stage, work, \
-                       staged, new_size, note";
+                       staged, new_size, note, estimate, took";
 
 impl Queue {
     pub fn open(file: &Path) -> Result<Queue> {
@@ -159,9 +163,22 @@ impl Queue {
                  work        TEXT,
                  staged      INTEGER NOT NULL DEFAULT 0,
                  new_size    INTEGER,
-                 note        TEXT
+                 note        TEXT,
+                 estimate    INTEGER,
+                 took        INTEGER
              );",
         )?;
+        // A queue written before the encode was timed gains the columns.
+        for column in ["estimate", "took"] {
+            let has: bool = db.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('queue') WHERE name = ?1",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE queue ADD COLUMN {column} INTEGER"))?;
+            }
+        }
         Ok(Queue { db: Mutex::new(db) })
     }
 
@@ -293,6 +310,38 @@ impl Queue {
         Ok(())
     }
 
+    /// Notes about how many seconds entry `id`'s encode should take.
+    pub fn set_estimate(&self, id: i64, seconds: u64) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET estimate = ?2 WHERE id = ?1",
+            params![id, seconds as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Notes how many seconds entry `id`'s encode took.
+    fn set_took(&self, id: i64, seconds: u64) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET took = ?2 WHERE id = ?1",
+            params![id, seconds as i64],
+        )?;
+        Ok(())
+    }
+
+    /// How the encodes done so far kept to their estimates, over every
+    /// entry that has both: what a run goes by until its own first file
+    /// is done.
+    pub fn pace(&self) -> Pace {
+        self.entries()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| Some((entry.took?, entry.estimate?)))
+            .fold(Pace::default(), |pace, (took, estimate)| Pace {
+                taken: pace.taken + took as f64,
+                expected: pace.expected + estimate as f64,
+            })
+    }
+
     /// Puts entry `id` back to waiting, with no new file.
     fn put_back(&self, id: i64, note: Option<&str>) -> Result<()> {
         self.set_work(id, None, false)?;
@@ -318,6 +367,8 @@ fn read(row: &rusqlite::Row) -> rusqlite::Result<Entry> {
         staged: row.get(9)?,
         new_size: row.get::<_, Option<i64>>(10)?.map(|size| size as u64),
         note: row.get(11)?,
+        estimate: row.get::<_, Option<i64>>(12)?.map(|s| s as u64),
+        took: row.get::<_, Option<i64>>(13)?.map(|s| s as u64),
     })
 }
 
@@ -374,6 +425,70 @@ const SLACK: u64 = 64 * 1024 * 1024;
 /// file being brought back.
 const ENCODE_SHARE: f64 = 0.97;
 
+/// Time taken against time expected, in seconds, over encodes that are
+/// done: how far off the estimates run on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pace {
+    pub taken: f64,
+    pub expected: f64,
+}
+
+/// About how long a run has left, from its items as `run` reports them:
+/// each file still to do, and what is left of the one in hand, at its
+/// estimate scaled by how the files this run has done kept to theirs
+/// (by `before`, from earlier runs, until one is done). A file with no
+/// estimate counts as a typical one. With `in_hand_only`, only the file in
+/// hand is left (the run ends after it). `None` with nothing to go by.
+pub fn time_left(items: &[ItemStatus], before: Pace, in_hand_only: bool) -> Option<Duration> {
+    let secs = |d: Duration| d.as_secs_f64();
+    let now = items
+        .iter()
+        .filter(|item| item.stage == job::Stage::Done)
+        .filter_map(|item| Some((secs(item.took?), secs(item.expected?))))
+        .fold(Pace::default(), |pace, (taken, expected)| Pace {
+            taken: pace.taken + taken,
+            expected: pace.expected + expected,
+        });
+    let pace = if now.expected > 0. { now } else { before };
+    let ratio = match pace.expected > 0. {
+        true => pace.taken / pace.expected,
+        false => 1.,
+    };
+    let mean = |values: Vec<f64>| {
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    let typical = mean(
+        items
+            .iter()
+            .filter_map(|item| Some(secs(item.expected?) * ratio))
+            .collect(),
+    )
+    .or_else(|| {
+        mean(
+            items
+                .iter()
+                .filter_map(|item| Some(secs(item.took?)))
+                .collect(),
+        )
+    })?;
+    let left: f64 = items
+        .iter()
+        .filter_map(|item| {
+            let share = match item.stage {
+                job::Stage::Active => match item.bytes_total {
+                    0 => 1.,
+                    total => 1. - item.bytes_done.min(total) as f64 / total as f64,
+                },
+                job::Stage::Waiting if !in_hand_only => 1.,
+                _ => return None,
+            };
+            let whole = item.expected.map_or(typical, |e| secs(e) * ratio);
+            Some(whole * share)
+        })
+        .sum();
+    Some(Duration::from_secs_f64(left))
+}
+
 /// What the person can ask of a run besides stopping it.
 #[derive(Default)]
 pub struct Controls {
@@ -427,6 +542,7 @@ pub fn run(
     progress.list(&paths);
     for (index, entry) in entries.iter().enumerate() {
         progress.size(index, entry.size, 1);
+        progress.expect(index, entry.estimate.map(Duration::from_secs));
     }
 
     for (index, entry) in entries.iter().enumerate() {
@@ -473,6 +589,11 @@ pub fn run(
         let ended = match result {
             Ok(End::Done { encoded }) => {
                 let took = encoded.then(|| began.elapsed().saturating_sub(held));
+                if let Some(took) = took
+                    && let Err(e) = queue.set_took(entry.id, took.as_secs())
+                {
+                    log::warn!("re-encode queue: “{name}”: {e:#}");
+                }
                 let after = queue
                     .entry(entry.id)
                     .ok()
@@ -1112,5 +1233,114 @@ mod tests {
         std::fs::remove_file(&to).unwrap();
         let err = copy(&from, &to, &AtomicBool::new(true), |_| {}).unwrap_err();
         assert!(err.is::<Cancelled>());
+    }
+
+    fn item(stage: job::Stage, expected: Option<u64>, took: Option<u64>) -> ItemStatus {
+        ItemStatus {
+            name: String::new(),
+            bytes_done: 0,
+            bytes_total: 100,
+            files: 1,
+            stage,
+            expected: expected.map(Duration::from_secs),
+            took: took.map(Duration::from_secs),
+            bytes_after: None,
+        }
+    }
+
+    #[test]
+    fn time_left_starts_from_the_estimates_and_follows_the_files_done() {
+        use job::Stage::{Active, Done, Failed, Skipped, Waiting};
+        let left = |items: &[ItemStatus], before: Pace, in_hand_only: bool| {
+            time_left(items, before, in_hand_only).map(|left| left.as_secs())
+        };
+        let mut items = vec![
+            item(Active, Some(600), None),
+            item(Waiting, Some(600), None),
+            item(Waiting, Some(1200), None),
+        ];
+        // Nothing done yet: the estimates as they are.
+        assert_eq!(left(&items, Pace::default(), false), Some(2400));
+        // Halfway through the file in hand.
+        items[0].bytes_done = 50;
+        assert_eq!(left(&items, Pace::default(), false), Some(2100));
+        // Earlier runs went twice as fast as estimated.
+        let before = Pace {
+            taken: 300.,
+            expected: 600.,
+        };
+        assert_eq!(left(&items, before, false), Some(1050));
+        // The first file done took half its estimate: the rest are halved,
+        // whatever earlier runs did.
+        items[0] = item(Done, Some(600), Some(300));
+        items[1].stage = Active;
+        let slower = Pace {
+            taken: 600.,
+            expected: 300.,
+        };
+        assert_eq!(left(&items, slower, false), Some(900));
+        // Ending after the file in hand.
+        assert_eq!(left(&items, slower, true), Some(300));
+        // Skipped and held files are not to do; a file with no estimate
+        // counts as a typical one: the mean estimate, 720 s, halved.
+        items.push(item(Skipped, Some(600), None));
+        items.push(item(Failed("Waiting for “Backup”".into()), Some(600), None));
+        items.push(item(Waiting, None, None));
+        assert_eq!(left(&items, slower, false), Some(900 + 360));
+    }
+
+    #[test]
+    fn time_left_without_estimates_goes_by_the_files_done() {
+        use job::Stage::{Done, Waiting};
+        let items = [
+            item(Done, None, Some(300)),
+            item(Waiting, None, None),
+            item(Waiting, None, None),
+        ];
+        let left = time_left(&items, Pace::default(), false);
+        assert_eq!(left.map(|left| left.as_secs()), Some(600));
+        let nothing = [item(Waiting, None, None)];
+        assert_eq!(time_left(&nothing, Pace::default(), false), None);
+    }
+
+    #[test]
+    fn a_queue_from_before_timing_gains_its_columns_and_keeps_its_entries() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE queue (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 volume      TEXT NOT NULL,
+                 volume_name TEXT NOT NULL,
+                 path        TEXT NOT NULL,
+                 recipe      TEXT NOT NULL,
+                 size        INTEGER NOT NULL,
+                 modified    INTEGER NOT NULL,
+                 stage       TEXT NOT NULL,
+                 work        TEXT,
+                 staged      INTEGER NOT NULL DEFAULT 0,
+                 new_size    INTEGER,
+                 note        TEXT
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO queue (volume, volume_name, path, recipe, size, modified, stage)
+             VALUES ('v', 'Backup', 'a.mkv', ?1, 10, 0, 'waiting')",
+            [serde_json::to_string(&RECIPE).unwrap()],
+        )
+        .unwrap();
+        let queue = Queue::with(db).unwrap();
+        let entry = &queue.entries().unwrap()[0];
+        assert_eq!((entry.estimate, entry.took), (None, None));
+        queue.set_estimate(entry.id, 600).unwrap();
+        queue.set_took(entry.id, 300).unwrap();
+        queue.set(entry.id, Stage::Done, None).unwrap();
+        assert_eq!(
+            queue.pace(),
+            Pace {
+                taken: 300.,
+                expected: 600.
+            }
+        );
     }
 }

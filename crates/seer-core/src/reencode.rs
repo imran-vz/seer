@@ -251,19 +251,32 @@ pub fn plan(info: &MediaInfo, size: u64, options: &Options) -> Plan {
     let video_now = (now as f64 * info.duration / 8.) as u64;
     let video_after = (after * info.duration / 8.) as u64;
     let saved = (video_now.saturating_sub(video_after) + sound_saved).min(size);
-    // A larger picture is slower to encode, a little less than in step.
-    let frames = info.duration * frame_rate;
-    let reference = 2560. * 1440.;
-    let seconds = frames / (speed(options.encoder) * (reference / pixels).powf(0.7));
     plan.estimate = Some(Estimate {
         bytes: size - saved,
         saved,
-        seconds: seconds as u64,
+        seconds: seconds(info.duration * frame_rate, pixels, options.encoder),
     });
     if (saved as f64) < size as f64 * WORTH_SAVING {
         plan.skip = Some(Skip::AlreadySmall);
     }
     plan
+}
+
+/// About how long encoding `frames` frames at `pixels` a frame takes.
+/// A larger picture is slower to encode, a little less than in step.
+fn seconds(frames: f64, pixels: f64, encoder: Encoder) -> u64 {
+    let reference = 2560. * 1440.;
+    (frames / (speed(encoder) * (reference / pixels).powf(0.7))) as u64
+}
+
+/// About how long encoding the file `info` describes as `recipe` says
+/// takes: the estimate [`plan`] gives, for a file already queued. `None`
+/// when the stream it encodes is not there.
+pub fn encode_seconds(info: &MediaInfo, recipe: &Recipe) -> Option<u64> {
+    let video = info.streams.iter().find(|s| s.index == recipe.stream)?;
+    let frame_rate = video.frame_rate.unwrap_or(USUAL_FRAME_RATE);
+    let pixels = f64::from(recipe.width) * f64::from(recipe.height);
+    Some(seconds(info.duration * frame_rate, pixels, recipe.encoder))
 }
 
 /// Bits a second of `video`: what the file says, or else what is left of

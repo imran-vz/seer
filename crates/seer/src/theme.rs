@@ -121,7 +121,7 @@ pub mod size {
     pub const DRAG_MIN: Pixels = px(48.);
 
     /// The running copy or move in the status bar: its label and its bar.
-    pub const TRANSFER_LABEL: Pixels = px(320.);
+    pub const TRANSFER_LABEL: Pixels = px(440.);
     pub const TRANSFER_BAR: Pixels = px(64.);
     /// Tallest the list of a transfer's items gets before it scrolls.
     pub const TRANSFER_LIST: Pixels = px(240.);

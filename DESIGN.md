@@ -315,7 +315,7 @@ chart is not grey on grey when the accent is Graphite.
   `theme::apply` sets its rem to `text::KIT_REM` (`BODY` / 0.875): the
   kit's body text is then `BODY` and its small text `SMALL`.
 - Other sizes with a token: titlebar search 180 / 144pt, crumb 140pt, drag
-  strip 48pt, transfer label and bar 320 / 64pt, chart height 168pt with a
+  strip 48pt, transfer label and bar 440 / 64pt, chart height 168pt with a
   1.5pt stroke and 3pt dash, legend swatch 8pt, inspector header icon 32pt,
   trace glyph 40pt. Views never keep size constants of their own.
 
@@ -706,9 +706,14 @@ All in `ui.rs`; see its doc comments for signatures.
   folder at the start of each run. **While it runs** the Mac is kept
   awake and the sheet shows the job: each row's state ("Waiting",
   "Encoding… 42%"; once done, After says "Saved 11.2 GB" and Time how
-  long the encode took, pauses left out), and in the footer the file it
-  is on and about how long is left, with Pause, Stop Encode (the file in
-  hand is left as it was) and Run in Background. Run in Background hides
+  long the encode took, pauses left out), and in the footer the job's
+  bar, the file it is on, how far it is and about how long is left, with
+  Pause, Stop Encode (the file in hand is left as it was) and Run in
+  Background. **Time left** starts from each file's estimate, kept in
+  the queue, and after every file is done the rest are scaled by how
+  long the files this run has done really took against their estimates
+  (until then, by earlier runs'). The status bar says it too:
+  "Re-encoding 321 videos · 4% · about 25 hours left". Run in Background hides
   the sheet but keeps it as it was (rules, filters, ticks, sort, scroll):
   View › Show Re-encode, Show Videos in the activity popover, or
   Re-encode again in the same folder while the job runs brings it back.

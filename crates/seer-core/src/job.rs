@@ -55,6 +55,8 @@ pub struct ItemStatus {
     /// Files in it; one for a file.
     pub files: u64,
     pub stage: Stage,
+    /// About how long its work should take, where the work can say.
+    pub expected: Option<Duration>,
     /// Once done, how long its work took, where the work measures it.
     pub took: Option<Duration>,
     /// Once done, its size afterwards, where the work changes it (a
@@ -146,6 +148,7 @@ impl Progress {
                 bytes_total: 0,
                 files: 0,
                 stage: Stage::Waiting,
+                expected: None,
                 took: None,
                 bytes_after: None,
             })
@@ -174,6 +177,13 @@ impl Progress {
                 item.bytes_done = item.bytes_total;
             }
             item.stage = stage;
+        }
+    }
+
+    /// Says about how long the work on the item at `index` should take.
+    pub fn expect(&self, index: usize, expected: Option<Duration>) {
+        if let Some(item) = self.state().items.get_mut(index) {
+            item.expected = expected;
         }
     }
 
