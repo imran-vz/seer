@@ -716,8 +716,11 @@ All in `ui.rs`; see its doc comments for signatures.
   each finished file there reads "Saved 1.2 GB in 42 min". A re-encode that stopped short
   keeps what is left in its queue: its block in the popover offers Carry
   On. One re-encode runs at a time, and it takes turns with rewrites; a
-  sheet opened while one runs shows it, and can start another when it
-  ends. Its receipt reads "Re-encoded 15 videos, saved 212 GB". **The
+  sheet opened while one runs shows it when the job has videos under
+  the sheet's folder, and can start another when it ends. A sheet on a
+  folder the job doesn't reach is its own: its footer says a re-encode
+  is already running, and Cancel or Escape closes it without touching
+  the job or the sheet kept in the background. Its receipt reads "Re-encoded 15 videos, saved 212 GB". **The
   encode gives way to everything else**: it runs on a thread of its own
   at low priority, with the decoder's, resizer's and encoder's threads
   lowered as they start (`seer_core::priority`), so an idle Mac encodes

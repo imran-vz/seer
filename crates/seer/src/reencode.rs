@@ -15,7 +15,9 @@
 //! Run in Background (or Escape) closes the sheet and leaves the job
 //! running; the window keeps the sheet as it was, and View › Show
 //! Re-encode (or Show Videos in the activity popover) brings it back. A
-//! sheet opened while a re-encode runs shows that one.
+//! sheet opened while a re-encode runs shows that one when it has videos
+//! under the sheet's folder; otherwise the sheet is its own, and can be
+//! cancelled.
 
 use crate::browser::folder_name;
 use crate::jobs::{Jobs, Kind as JobKind};
@@ -197,6 +199,12 @@ impl Video {
             _ => plan.recipe,
         }
     }
+}
+
+/// Whether a job rewriting `files` has any video under `root`: a sheet on
+/// `root` shows that job.
+fn reaches(root: &std::path::Path, files: &[PathBuf]) -> bool {
+    files.iter().any(|file| file.starts_with(root))
 }
 
 /// The audio formats the table can be narrowed to, as the engine names
@@ -642,11 +650,14 @@ impl Reencode {
             let jobs = Jobs::global(cx);
             let jobs = jobs.read(cx);
             // Take up the re-encode that is running: the one just asked
-            // for, or one that was running when the sheet opened.
+            // for, or one that was running when the sheet opened and has
+            // videos under this folder. One wholly elsewhere is not this
+            // sheet's to show, hold or stop.
             let current = jobs.reencoding();
-            if let Some(job) =
-                current.filter(|job| self.run.as_ref().is_none_or(|run| run.id != job.id))
-            {
+            if let Some(job) = current.filter(|job| {
+                self.run.as_ref().is_none_or(|run| run.id != job.id)
+                    && (self.asked || reaches(&self.root, &job.files))
+            }) {
                 let index: HashMap<&std::path::Path, usize> = self
                     .files
                     .iter()
@@ -1946,11 +1957,12 @@ mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
     use super::{
         COLUMNS, Column, Facts, Filter, SortFacts, Totals, audio_tip, column_widths, compare,
-        known_format, plan_note,
+        known_format, plan_note, reaches,
     };
     use gpui_kit::px;
     use seer_core::reencode::Sound;
     use std::cmp::Ordering as Order;
+    use std::path::{Path, PathBuf};
 
     fn facts<'a>(title: &'a str) -> SortFacts<'a> {
         SortFacts {
@@ -2073,5 +2085,20 @@ mod tests {
         // Too narrow for everything: the name keeps its floor.
         let narrow = column_widths(px(300.));
         assert!(narrow[0] >= super::size::CLEANUP_NAME_MIN);
+    }
+
+    #[test]
+    fn a_sheet_shows_only_a_reencode_with_videos_under_its_folder() {
+        let job: Vec<PathBuf> = ["/Series/Show/S01/a.mkv", "/Series/Show/S02/b.mkv"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert!(reaches(Path::new("/Series/Show"), &job));
+        assert!(reaches(Path::new("/Series"), &job));
+        assert!(reaches(Path::new("/Series/Show/S02"), &job));
+        assert!(!reaches(Path::new("/Series/Doctor Who"), &job));
+        // A folder whose name only begins the same is another folder.
+        assert!(!reaches(Path::new("/Series/Sho"), &job));
+        assert!(!reaches(Path::new("/Series/Show"), &[]));
     }
 }

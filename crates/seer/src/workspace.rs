@@ -952,9 +952,9 @@ impl Workspace {
 
     /// Opens Re-encode for everything under this folder: its videos in one
     /// table, with what encoding each again would save. A re-encode that
-    /// is running is shown, whichever folder started it; the sheet that
-    /// started it, sent to the background from this folder, comes back as
-    /// it was.
+    /// is running is shown when it has videos under this folder; the sheet
+    /// that started it, sent to the background from this folder, comes
+    /// back as it was.
     fn open_reencode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
             return;
@@ -977,13 +977,18 @@ impl Workspace {
     }
 
     /// Show Re-encode: brings back the sheet that was sent to the
-    /// background, as it was. With none, opens one on the folder that
-    /// holds every video the running re-encode has.
+    /// background, as it was, unless another re-encode has started since.
+    /// Otherwise opens one on the folder that holds every video the
+    /// running re-encode has.
     fn show_reencode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
             return;
         }
-        if let Some(sheet) = self.parked_reencode.take() {
+        let reencoding = Jobs::global(cx).read(cx).reencoding().is_some();
+        let parked = self
+            .parked_reencode
+            .take_if(|sheet| sheet.read(cx).running(cx) || !reencoding);
+        if let Some(sheet) = parked {
             self.close_places(false, window, cx);
             self.remember_focus(window, cx);
             sheet.read(cx).focus_handle(cx).focus(window, cx);
@@ -1003,10 +1008,12 @@ impl Workspace {
         }
     }
 
-    /// Opens a new Re-encode sheet on `root`, in place of any kept in the
-    /// background.
+    /// Opens a new Re-encode sheet on `root`. One kept in the background
+    /// stays while its re-encode runs, for Show Re-encode to bring back;
+    /// one whose re-encode has ended gives way to it.
     fn present_reencode(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.parked_reencode = None;
+        self.parked_reencode
+            .take_if(|sheet| !sheet.read(cx).running(cx));
         self.close_places(false, window, cx);
         self.remember_focus(window, cx);
         let options = self.reencode_options;
