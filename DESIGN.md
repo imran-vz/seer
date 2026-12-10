@@ -694,10 +694,23 @@ All in `ui.rs`; see its doc comments for signatures.
   seconds decode. **Originals go to the Trash**, and on a disk with a
   Trash of its own the space comes back only when it is emptied: the
   receipt says so ("Saved 212 GB. Empty the Trash to reclaim it."). **It
-  survives being interrupted.** The queue and each file's stage (Waiting,
+  goes on without the app.** The encoding is done by a worker process of
+  its own (Seer's executable, so it has Seer's access to files and
+  disks), started detached from the app: quitting Seer, closing its
+  window or Seer crashing leaves it running. Each run's files, how far it
+  has got, how it ended and what was asked of it (pause, stop after this
+  file, stop) are written to the queue's database every half second,
+  and the app follows the run from there. Opened while the worker runs,
+  Seer shows the re-encode where it is (status bar, popover, Show
+  Re-encode) with the same controls. Opened after it ended, the status
+  bar keeps its receipt ("Re-encoded 15 videos, saved 212 GB") until it
+  is dismissed. Nothing starts the worker but Seer, so a disk that comes
+  back while Seer is closed waits for Seer to be opened. **It survives
+  being interrupted.** The queue and each file's stage (Waiting,
   Encoding, Encoded, Copying back, Swapping, Done) are written to
-  SQLite, keyed by the disk's identity and the file's path. On the next
-  launch Seer offers to carry on: a file that was encoding starts again,
+  SQLite, keyed by the disk's identity and the file's path. When the
+  worker itself was stopped (a crash, logging out), the next launch
+  offers to carry on: a file that was encoding starts again,
   one already encoded resumes at its copy back, and a swap cut short is
   finished from whichever file is there. A file changed since it was
   queued is left alone. A disk that goes away holds its files ("Waiting
@@ -784,7 +797,8 @@ All in `ui.rs`; see its doc comments for signatures.
   moves don't wait. **Quitting never cuts a job off**: Quit, or closing the
   window, while a job runs asks first ("Quit while 2 jobs are running?",
   Stop and Quit / Cancel); Stop and Quit stops every job, leaving a file
-  being rewritten as it was, and quits once they have ended. A quit that
+  being rewritten as it was, and quits once they have ended. A re-encode
+  is not asked about and not stopped: it goes on in its worker. A quit that
   can't be refused (logging out) removes the partial copy of any file
   being rewritten. Seer writes each job's start and end, quits and panics
   to its log (`platform::log_file`; ~/Library/Logs/Seer/Seer.log on the

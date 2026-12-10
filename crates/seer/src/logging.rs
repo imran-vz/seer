@@ -1,6 +1,7 @@
-//! What Seer writes down for itself: when it starts and quits, each job's
-//! start and end, warnings, and any panic with where it happened and its
-//! backtrace, one line per entry with the time in UTC. The file is
+//! What Seer writes down for itself: when it (or its re-encode worker)
+//! starts and quits, each job's start and end, warnings, and any panic
+//! with where it happened and its backtrace, one line per entry with the
+//! time in UTC. The file is
 //! `platform::log_file`; it starts afresh once it passes a megabyte.
 //!
 //! Seer's own entries are kept from Info up; other crates' from Warn.
@@ -45,9 +46,10 @@ impl log::Log for FileLog {
     }
 }
 
-/// Starts the log and records panics in it. Without a place to write,
-/// Seer runs without one.
-pub fn init() {
+/// Starts the log and records panics in it, as `who` (Seer, or its
+/// re-encode worker, which writes to the same file). Without a place to
+/// write, Seer runs without one.
+pub fn init(who: &str) {
     let Some(path) = crate::platform::log_file() else {
         return;
     };
@@ -55,15 +57,17 @@ pub fn init() {
         std::fs::create_dir_all(dir).ok();
     }
     let full = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LIMIT);
+    // Always appended to, since the app and its worker both write here.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
-        .append(!full)
-        .truncate(full)
+        .append(true)
         .open(&path);
     let Ok(file) = file else {
         return;
     };
+    if full {
+        file.set_len(0).ok();
+    }
     if log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).is_err() {
         return;
     }
@@ -79,7 +83,11 @@ pub fn init() {
         log::logger().flush();
         earlier(info);
     }));
-    log::info!("Seer {} started", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "{who} {} started (process {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
 }
 
 /// `time` in UTC as "2026-12-07 17:26:23Z".

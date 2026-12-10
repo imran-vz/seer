@@ -17,6 +17,7 @@ mod reencode;
 mod state;
 mod theme;
 mod ui;
+mod worker;
 mod workspace;
 
 use actions::*;
@@ -28,11 +29,21 @@ use theme::size;
 use workspace::Workspace;
 
 fn main() {
-    logging::init();
+    // `seer --reencode-worker` is the re-encode worker, with no window.
+    let worker = std::env::args_os().nth(1).as_deref() == Some(worker::FLAG.as_ref());
+    logging::init(match worker {
+        true => "Re-encode worker",
+        false => "Seer",
+    });
     if let Err(e) = seer_core::init() {
         log::error!("could not start FFmpeg: {e:#}");
         eprintln!("Seer could not start FFmpeg: {e:#}");
         std::process::exit(1);
+    }
+    if worker {
+        let status = worker::main();
+        log::logger().flush();
+        std::process::exit(status);
     }
 
     gpui_kit::application()
@@ -52,7 +63,8 @@ fn main() {
             jobs::Jobs::init(cx);
 
             bind_keys(cx);
-            // Asks first while jobs run, so none is cut off mid-file.
+            // Asks first while jobs run, so none is cut off mid-file. A
+            // re-encode goes on in its worker.
             cx.on_action(|_: &Quit, cx| jobs::request_quit(cx));
             // A quit that can't be refused (logging out): leave nothing
             // half-written behind.
@@ -125,8 +137,10 @@ fn main() {
                 native::hide_window_buttons();
             }
             cx.activate(true);
-            // Re-encodes a quit or a crash cut short are offered again.
-            jobs::offer_to_carry_on(cx);
+            // A re-encode still going is shown again, one that ended while
+            // Seer was closed says how it went, and one cut short is
+            // offered again.
+            jobs::take_up_at_launch(cx);
         });
 }
 

@@ -15,9 +15,16 @@
 //! finished from whichever file is there. A file is remembered by its
 //! disk's identity and its path within the disk ([`crate::volume`]); while
 //! its disk is away it waits, and nothing is lost.
+//!
+//! The queue is worked through by a process of its own (`crate::worker`),
+//! so a re-encode goes on when the app is quit. Each time through is a
+//! [`Run`], kept in the same database: its files, how far it has got, how
+//! it ended, and what the app has asked of it (pause, end after the file
+//! in hand, stop). The app reads it to show the run, and the worker reads
+//! what is asked.
 
 use crate::bitrate::Cancelled;
-use crate::job::{self, ItemStatus, Outcome, Progress};
+use crate::job::{self, ItemStatus, Outcome, Progress, Snapshot};
 use crate::priority;
 use crate::remux::partial_path;
 use crate::transcode::{self, Encoder, NotSmaller, Recipe};
@@ -148,6 +155,9 @@ impl Queue {
     }
 
     fn with(db: Connection) -> Result<Queue> {
+        // The app and the worker share the file; each waits its turn to
+        // write rather than failing.
+        db.busy_timeout(BUSY)?;
         // A stage must be on disk before the work it names is begun.
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -167,6 +177,20 @@ impl Queue {
                  note        TEXT,
                  estimate    INTEGER,
                  took        INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS runs (
+                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pid      INTEGER NOT NULL,
+                 started  INTEGER NOT NULL,
+                 ended    INTEGER,
+                 files    TEXT NOT NULL,
+                 progress TEXT,
+                 outcome  TEXT,
+                 saved    INTEGER NOT NULL DEFAULT 0,
+                 pause    INTEGER NOT NULL DEFAULT 0,
+                 finish   INTEGER NOT NULL DEFAULT 0,
+                 stop     INTEGER NOT NULL DEFAULT 0,
+                 seen     INTEGER NOT NULL DEFAULT 0
              );",
         )?;
         // A queue written before the encode was timed gains the columns.
@@ -185,6 +209,11 @@ impl Queue {
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         crate::mtp::lock(&self.db)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_for_tests(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db()
     }
 
     /// Queues the file at `path` to be re-encoded as `recipe` says, and
@@ -358,6 +387,202 @@ impl Queue {
         self.set_work(id, None, false)?;
         self.set(id, Stage::Waiting, note)
     }
+
+    /// Writes down that process `pid` has begun a run over `files`, and
+    /// gives the run's id. Runs from long ago are let go.
+    pub fn begin_run(&self, pid: u32, files: &[PathBuf]) -> Result<i64> {
+        let files: Vec<String> = files
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        let db = self.db();
+        db.execute(
+            "INSERT INTO runs (pid, started, files) VALUES (?1, ?2, ?3)",
+            params![pid, now(), serde_json::to_string(&files)?],
+        )?;
+        let id = db.last_insert_rowid();
+        db.execute(
+            "DELETE FROM runs WHERE id <= ?1 AND ended IS NOT NULL",
+            [id - RUNS_KEPT],
+        )?;
+        Ok(id)
+    }
+
+    /// Writes down how far run `id` has got.
+    pub fn record(&self, id: i64, progress: &Snapshot) -> Result<()> {
+        self.db().execute(
+            "UPDATE runs SET progress = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(progress)?],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down that run `id` has ended, as `progress` and `outcome`
+    /// say, its files having come out `saved` bytes smaller.
+    pub fn end_run(
+        &self,
+        id: i64,
+        progress: &Snapshot,
+        outcome: &Outcome,
+        saved: u64,
+    ) -> Result<()> {
+        self.db().execute(
+            "UPDATE runs SET ended = ?2, progress = ?3, outcome = ?4, saved = ?5 WHERE id = ?1",
+            params![
+                id,
+                now(),
+                serde_json::to_string(progress)?,
+                serde_json::to_string(outcome)?,
+                saved as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ends every run still written down as going: what a worker that was
+    /// cut off without warning (a crash, a power cut) left. Only to be
+    /// called when no worker is running. Each is ended as stopped, after
+    /// the files it had done.
+    pub fn end_interrupted(&self) -> Result<()> {
+        let runs = self.runs_where("ended IS NULL")?;
+        for run in runs {
+            let progress = run.progress.unwrap_or_default().interrupted();
+            let done = progress
+                .items
+                .iter()
+                .filter(|item| item.stage == job::Stage::Done)
+                .count();
+            let outcome = Outcome {
+                done,
+                failed: Vec::new(),
+                cancelled: true,
+            };
+            log::warn!("re-encode queue: run {} was cut off", run.id);
+            self.end_run(run.id, &progress, &outcome, run.saved)?;
+        }
+        Ok(())
+    }
+
+    pub fn run(&self, id: i64) -> Result<Option<Run>> {
+        Ok(self.runs_where(&format!("id = {id}"))?.pop())
+    }
+
+    /// The run begun last, if there has been one.
+    pub fn latest_run(&self) -> Result<Option<Run>> {
+        Ok(self.runs_where("id = (SELECT MAX(id) FROM runs)")?.pop())
+    }
+
+    fn runs_where(&self, condition: &str) -> Result<Vec<Run>> {
+        let db = self.db();
+        let mut query = db.prepare(&format!(
+            "SELECT id, pid, started, ended, files, progress, outcome, saved, pause, finish,
+                    stop, seen
+             FROM runs WHERE {condition} ORDER BY id"
+        ))?;
+        let rows = query.query_map([], read_run)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Asks run `id` to hold where it is, to end after the file in hand,
+    /// and to stop, or takes that back. The worker reads it as it goes.
+    pub fn ask(&self, id: i64, asked: Asked) -> Result<()> {
+        self.db().execute(
+            "UPDATE runs SET pause = ?2, finish = ?3, stop = ?4 WHERE id = ?1",
+            params![id, asked.pause, asked.finish, asked.stop],
+        )?;
+        Ok(())
+    }
+
+    /// What has been asked of run `id`.
+    pub fn asked(&self, id: i64) -> Result<Asked> {
+        Ok(self.db().query_row(
+            "SELECT pause, finish, stop FROM runs WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(Asked {
+                    pause: row.get(0)?,
+                    finish: row.get(1)?,
+                    stop: row.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    /// Notes that the person has seen how run `id` ended.
+    pub fn saw(&self, id: i64) -> Result<()> {
+        self.db()
+            .execute("UPDATE runs SET seen = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+}
+
+/// How long one process waits for the other to finish writing.
+const BUSY: Duration = Duration::from_secs(10);
+
+/// How many runs are kept, so how the last ones ended can be shown.
+const RUNS_KEPT: i64 = 20;
+
+/// One time a worker went through the queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub id: i64,
+    /// The worker that ran it.
+    pub pid: u32,
+    /// When it began and ended, in seconds since 1970.
+    pub started: i64,
+    pub ended: Option<i64>,
+    /// Where its files were when it began, in its order.
+    pub files: Vec<PathBuf>,
+    /// How far it had got when last written down.
+    pub progress: Option<Snapshot>,
+    /// How it ended, once it has.
+    pub outcome: Option<Outcome>,
+    /// Bytes its finished files came out smaller by, once it has ended.
+    pub saved: u64,
+    pub asked: Asked,
+    /// Whether the person has seen how it ended.
+    pub seen: bool,
+}
+
+/// What the app has asked of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// Hold the encode in hand where it is.
+    pub pause: bool,
+    /// End once the file in hand is done.
+    pub finish: bool,
+    /// Stop, leaving the file in hand as it was.
+    pub stop: bool,
+}
+
+fn read_run(row: &rusqlite::Row) -> rusqlite::Result<Run> {
+    fn json<T: serde::de::DeserializeOwned>(text: Option<String>) -> Option<T> {
+        serde_json::from_str(&text?).ok()
+    }
+    let files: Vec<String> = json(row.get(4)?).unwrap_or_default();
+    Ok(Run {
+        id: row.get(0)?,
+        pid: row.get(1)?,
+        started: row.get(2)?,
+        ended: row.get(3)?,
+        files: files.into_iter().map(PathBuf::from).collect(),
+        progress: json(row.get(5)?),
+        outcome: json(row.get(6)?),
+        saved: row.get::<_, i64>(7)? as u64,
+        asked: Asked {
+            pause: row.get(8)?,
+            finish: row.get(9)?,
+            stop: row.get(10)?,
+        },
+        seen: row.get(11)?,
+    })
+}
+
+/// Seconds since 1970.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
 }
 
 fn read(row: &rusqlite::Row) -> rusqlite::Result<Entry> {

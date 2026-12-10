@@ -5,8 +5,13 @@
 //! The work fills in a [`Progress`] as it goes, from whatever thread it runs
 //! on; the app reads it to draw progress, and sets its stop flag. When the
 //! work ends it says how it went in an [`Outcome`].
+//!
+//! Work run by another process (a re-encode, `crate::worker`) is shown
+//! through a [`Snapshot`] of its `Progress`, written down by the process
+//! doing the work and put into a `Progress` of the app's own.
 
 use crate::mtp::{lock, name_of};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,7 +39,7 @@ struct State {
 }
 
 /// How far one of the items asked for has got.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     Waiting,
     Active,
@@ -45,7 +50,7 @@ pub enum Stage {
 }
 
 /// One of the items asked for: a file, or a folder with all that is in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStatus {
     pub name: String,
     pub bytes_done: u64,
@@ -216,9 +221,65 @@ impl Progress {
     pub fn end_files(&self, count: u64) {
         self.files_done.fetch_add(count, Ordering::Relaxed);
     }
+
+    /// Everything it says, to be shown by another process. The stop flag
+    /// is not part of it.
+    pub fn snapshot(&self) -> Snapshot {
+        let state = self.state();
+        Snapshot {
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total.load(Ordering::Relaxed),
+            items: state.items.clone(),
+            active: state.active,
+            file: state.file.clone(),
+        }
+    }
+
+    /// Makes it say what `snapshot` says, leaving its stop flag as it is.
+    pub fn restore(&self, snapshot: &Snapshot) {
+        let mut state = self.state();
+        self.bytes_done
+            .store(snapshot.bytes_done, Ordering::Relaxed);
+        self.bytes_total
+            .store(snapshot.bytes_total, Ordering::Relaxed);
+        self.files_done
+            .store(snapshot.files_done, Ordering::Relaxed);
+        self.files_total
+            .store(snapshot.files_total, Ordering::Relaxed);
+        state.items.clone_from(&snapshot.items);
+        state.active = snapshot.active;
+        state.file.clone_from(&snapshot.file);
+    }
 }
 
-#[derive(Debug, Default)]
+/// What a [`Progress`] says at one moment, as it is written down.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub items: Vec<ItemStatus>,
+    pub active: Option<usize>,
+    pub file: String,
+}
+
+impl Snapshot {
+    /// As a run cut off without warning left it: the item that was in
+    /// hand is waiting again, since nothing came of it.
+    pub fn interrupted(mut self) -> Snapshot {
+        if let Some(item) = self.active.and_then(|active| self.items.get_mut(active)) {
+            item.stage = Stage::Waiting;
+        }
+        self.active = None;
+        self.file.clear();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     /// Items that got done.
     pub done: usize,

@@ -13,35 +13,41 @@
 //! its turn, listed and stoppable meanwhile ([`Job::queued`]).
 //!
 //! A re-encode is a rewrite that takes hours, so it has more to it. Its
-//! files are kept in a queue on disk (`seer_core::queue`) that outlasts
-//! the app: what a quit, a crash or an unplugged disk interrupts is taken
-//! up again ([`offer_to_carry_on`], [`Jobs::disk_arrived`]). It can be
-//! paused and told to end after the file in hand, and the computer is kept
+//! files are kept in a queue on disk (`seer_core::queue`), and it is done
+//! by a process of its own (`worker`), which goes on when the app quits:
+//! the job here only follows it, and asks it to pause, to end after the
+//! file in hand, or to stop. At launch the app follows a re-encode still
+//! going, says how one that ended while it was closed went, and offers
+//! to carry on with what a crash or an unplugged disk left unfinished
+//! ([`take_up_at_launch`], [`Jobs::disk_arrived`]). The computer is kept
 //! awake while it runs. One runs at a time.
 //!
 //! Quitting while jobs run asks first ([`request_quit`]); stopping them
-//! leaves a file being rewritten as it was. Every job's start and end is
+//! leaves a file being rewritten as it was. A re-encode that has begun is
+//! not stopped: it goes on without the app. Every job's start and end is
 //! written to Seer's log (`logging`).
 
 use crate::browser::folder_name;
 use crate::devices::Devices;
 use crate::library::{Library, Probe, probe_one};
-use crate::platform;
 use crate::theme::motion;
+use crate::worker;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, Global, PromptLevel, SharedString, Task,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, PromptLevel,
+    SharedString, Task,
 };
 use seer_core::format;
 use seer_core::job::{ItemStatus, Outcome, Progress, Stage};
-use seer_core::queue::{self, Controls, Queue, Workplace};
+use seer_core::queue::{self, Controls, Queue, Run, Workplace};
 use seer_core::reencode;
 use seer_core::remux::{self, Edits};
 use seer_core::transcode::{Encoder, Recipe};
 use seer_core::transfer::{self, Mode};
+use seer_core::worker::Target;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub enum JobsEvent {
@@ -264,11 +270,11 @@ struct Encode {
     controls: Arc<Controls>,
     /// Bytes its finished files came out smaller by, set as it ends.
     saved: Arc<AtomicU64>,
+    /// The worker's run it follows, once found; zero until then.
+    run: Arc<AtomicI64>,
     /// How earlier encodes kept to their estimates: what its time left
     /// goes by until its own first file is done.
     pace: queue::Pace,
-    /// Keeps the computer awake while it runs.
-    _awake: Option<platform::Awake>,
 }
 
 /// What a job does on its background thread.
@@ -285,6 +291,12 @@ impl Job {
     /// a re-encode that has begun.
     pub fn pausable(&self) -> bool {
         self.encode.is_some() && !self.queued
+    }
+
+    /// Whether it goes on when the app quits: a re-encode that has been
+    /// handed to its worker.
+    fn outlives_app(&self) -> bool {
+        self.pausable()
     }
 
     /// Held where it is until resumed.
@@ -352,6 +364,12 @@ pub struct Finished {
     pub at: Instant,
     /// Put away with Dismiss in the activity popover.
     pub dismissed: bool,
+    /// The re-encode worker's run it tells of, which is noted as seen once
+    /// it is dismissed.
+    run: Option<i64>,
+    /// It ended while Seer was closed, so it stays until it is dismissed,
+    /// however it went.
+    kept: bool,
 }
 
 impl Finished {
@@ -361,6 +379,7 @@ impl Finished {
     fn current(&self) -> bool {
         match self.ending {
             _ if self.dismissed => false,
+            _ if self.kept => true,
             Ending::Done => self.at.elapsed() < motion::NOTICE,
             Ending::Stopped | Ending::Failed => true,
         }
@@ -368,7 +387,7 @@ impl Finished {
 
     /// Whether it waits for Dismiss rather than going by itself.
     pub fn needs_dismissing(&self) -> bool {
-        self.ending != Ending::Done
+        self.ending != Ending::Done || self.kept
     }
 
     /// A stop or a failure nobody has dismissed yet.
@@ -419,7 +438,7 @@ pub struct Jobs {
     /// The question asked before quitting is on screen.
     asking_to_quit: bool,
     /// Stop and Quit was chosen: jobs are being stopped, and the app quits
-    /// once the last has ended.
+    /// once the last that holds it has ended.
     quitting: bool,
     /// The re-encode queue. `None` when it could not be opened.
     queue: Option<Arc<Queue>>,
@@ -456,16 +475,13 @@ impl Jobs {
             ticking: false,
             asking_to_quit: false,
             quitting: false,
-            queue: crate::state::data_file("queue.sqlite").and_then(|file| {
+            queue: worker::queue_file().and_then(|file| {
                 Queue::open(&file)
                     .inspect_err(|e| log::warn!("re-encode queue: {e:#}"))
                     .ok()
                     .map(Arc::new)
             }),
-            workplace: Workplace {
-                folder: crate::state::data_file("Re-encoding").unwrap_or_default(),
-                reserve: queue::RESERVE,
-            },
+            workplace: worker::workplace(),
             queueing: false,
             carrying_on: false,
             paces: HashMap::new(),
@@ -573,7 +589,7 @@ impl Jobs {
         };
         self.finished
             .iter()
-            .filter(|f| f.unresolved() && Some(f.id) != shown)
+            .filter(|f| f.unresolved() && f.ending != Ending::Done && Some(f.id) != shown)
             .fold(Unresolved::default(), |mut sum, f| {
                 match f.ending {
                     Ending::Failed => sum.failed += 1,
@@ -642,6 +658,9 @@ impl Jobs {
     pub fn dismiss(&mut self, id: usize, cx: &mut Context<Self>) {
         if let Some(finished) = self.finished.iter_mut().find(|f| f.id == id) {
             finished.dismissed = true;
+            if let Some(run) = finished.run {
+                self.saw(run, cx);
+            }
         }
         // With nothing left to show, the trigger and its popover go, and
         // the popover can no longer say it closed.
@@ -745,7 +764,7 @@ impl Jobs {
         let cache = Library::global(cx).read(cx).cache();
         cx.spawn(async move |this, cx| {
             let found = queue.clone();
-            let (entries, pace) = cx
+            let (paths, pace) = cx
                 .background_spawn(async move {
                     for (path, recipe) in &files {
                         if let Err(e) = found.add(path, recipe) {
@@ -774,28 +793,24 @@ impl Jobs {
                     if entries.iter().all(|entry| entry.location().is_none()) {
                         entries.clear();
                     }
-                    let entries = entries
-                        .into_iter()
-                        .map(|entry| {
-                            let path = entry.location().unwrap_or_else(|| entry.path.clone());
-                            ((entry.id, path), entry.recipe.encoder)
-                        })
-                        .collect::<Vec<_>>();
                     // Until its own first file is done, the run goes by
                     // how the encoder of its first file has been doing.
-                    let encoder = entries.first().map(|(_, encoder)| *encoder);
-                    let pace = encoder
-                        .and_then(|encoder| found.paces().remove(&encoder))
+                    let pace = entries
+                        .first()
+                        .and_then(|entry| found.paces().remove(&entry.recipe.encoder))
                         .unwrap_or_default();
-                    let entries: Vec<(i64, PathBuf)> =
-                        entries.into_iter().map(|(entry, _)| entry).collect();
-                    (entries, pace)
+                    // Where each file is, in the order the worker takes them.
+                    let paths: Vec<PathBuf> = entries
+                        .into_iter()
+                        .map(|entry| entry.location().unwrap_or_else(|| entry.path.clone()))
+                        .collect();
+                    (paths, pace)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.queueing = false;
-                if !entries.is_empty() && !this.quitting {
-                    this.start_reencode(queue, entries, pace, cx);
+                if !paths.is_empty() && !this.quitting {
+                    this.start_reencode(queue, paths, None, pace, cx);
                 }
                 cx.notify();
             })
@@ -804,28 +819,70 @@ impl Jobs {
         .detach();
     }
 
-    /// Starts the job that works through `entries` of the queue: each is
-    /// an entry's id and where its file is.
+    /// Starts the job that follows a re-encode of `paths`: a worker it
+    /// starts, once the job's turn comes, or the worker's run `found`
+    /// going at launch.
     fn start_reencode(
         &mut self,
         queue: Arc<Queue>,
-        entries: Vec<(i64, PathBuf)>,
+        paths: Vec<PathBuf>,
+        found: Option<&Run>,
         pace: queue::Pace,
         cx: &mut Context<Self>,
     ) {
-        let (ids, paths): (Vec<i64>, Vec<PathBuf>) = entries.into_iter().unzip();
         let first = folder_name(&paths[0]);
         let progress = Arc::new(Progress::default());
         progress.list(&paths);
         let controls = Arc::new(Controls::default());
+        if let Some(run) = found {
+            if let Some(snapshot) = &run.progress {
+                progress.restore(snapshot);
+            }
+            // As the person left it.
+            controls.pause.store(run.asked.pause, Ordering::Relaxed);
+            controls
+                .finish_current
+                .store(run.asked.finish, Ordering::Relaxed);
+            if run.asked.stop {
+                progress.cancel();
+            }
+        }
         let saved = Arc::new(AtomicU64::new(0));
-        let workplace = self.workplace.clone();
+        let followed_run = Arc::new(AtomicI64::new(0));
+        let found = found.map(|run| run.id);
         let work = {
-            let (controls, saved) = (controls.clone(), saved.clone());
+            let (controls, saved, followed_run) =
+                (controls.clone(), saved.clone(), followed_run.clone());
             move |progress: &Progress| {
-                let outcome = queue::run(&queue, &workplace, progress, &controls);
-                saved.store(queue.saved(&ids), Ordering::Relaxed);
-                outcome
+                let target = match found {
+                    Some(run) => Target::Run(run),
+                    None => {
+                        let after = queue.latest_run().ok().flatten().map(|run| run.id);
+                        if let Err(e) = worker::start() {
+                            log::error!("re-encode worker: {e}");
+                            return Outcome {
+                                failed: vec![(
+                                    "The re-encode".to_owned(),
+                                    format!("Seer’s encoder didn’t start: {e}"),
+                                )],
+                                ..Outcome::default()
+                            };
+                        }
+                        Target::After(after)
+                    }
+                };
+                let followed = seer_core::worker::follow(
+                    &queue,
+                    &worker::lock_file(),
+                    target,
+                    progress,
+                    &controls,
+                    seer_core::worker::EVERY,
+                    seer_core::worker::START_WAIT,
+                );
+                saved.store(followed.saved, Ordering::Relaxed);
+                followed_run.store(followed.run.unwrap_or(0), Ordering::Relaxed);
+                followed.outcome
             }
         };
         let id = self.start(
@@ -842,8 +899,8 @@ impl Jobs {
             job.encode = Some(Encode {
                 controls,
                 saved,
+                run: followed_run,
                 pace,
-                _awake: platform::keep_awake("Re-encoding videos"),
             });
         }
     }
@@ -1042,6 +1099,14 @@ impl Jobs {
             log::warn!("job {id}: “{name}”: {reason}");
         }
         self.finish(id, job.kind, ending, summary, job.progress.clone(), cx);
+        // Seen as it ended, so not told of again at the next launch.
+        let run = job
+            .encode
+            .as_ref()
+            .map(|encode| encode.run.load(Ordering::Relaxed));
+        if let Some(run) = run.filter(|run| *run > 0) {
+            self.saw(run, cx);
+        }
         if job.kind.rewrites() && !self.quitting {
             let next = self.running.iter().find(|job| job.queued).map(|job| job.id);
             if let Some(next) = next {
@@ -1052,11 +1117,33 @@ impl Jobs {
             self.read_paces(cx);
         }
         cx.emit(JobsEvent::Finished);
-        if self.quitting && self.running.is_empty() {
+        if self.quitting && self.holding_quit() == 0 {
             log::info!("quit: every job has stopped");
             cx.quit();
         }
         cx.notify();
+    }
+
+    /// How many running jobs a quit would cut off: every one but a
+    /// re-encode its worker is doing, which goes on without the app.
+    fn holding_quit(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|job| !job.outlives_app())
+            .count()
+    }
+
+    /// Notes in the queue that the person has seen how run `run` ended.
+    fn saw(&self, run: i64, cx: &mut Context<Self>) {
+        let Some(queue) = self.queue.clone() else {
+            return;
+        };
+        cx.background_spawn(async move {
+            if let Err(e) = queue.saw(run) {
+                log::warn!("re-encode queue: {e:#}");
+            }
+        })
+        .detach();
     }
 
     /// Stops every job and quits once they have all ended, so a file being
@@ -1066,15 +1153,20 @@ impl Jobs {
         self.quitting = true;
         log::info!(
             "quit: stopping {}",
-            format::count(self.running.len(), "job")
+            format::count(self.holding_quit(), "job")
         );
-        let ids: Vec<usize> = self.running.iter().map(|job| job.id).collect();
+        let ids: Vec<usize> = self
+            .running
+            .iter()
+            .filter(|job| !job.outlives_app())
+            .map(|job| job.id)
+            .collect();
         // A job waiting its turn ends at once; the last to end quits
         // (`complete`).
         for id in ids {
             self.cancel(id, cx);
         }
-        if self.running.is_empty() {
+        if self.holding_quit() == 0 {
             return;
         }
         cx.spawn(async move |_, cx| {
@@ -1090,6 +1182,11 @@ impl Jobs {
     /// being rewritten, so nothing half-written is left beside it.
     pub fn abandon(&mut self) {
         for job in &self.running {
+            // A re-encode its worker is doing goes on: stopping the job
+            // here would ask the worker to stop.
+            if job.outlives_app() {
+                continue;
+            }
             job.progress.cancel();
             // A re-encode's files are in its queue, which knows what to
             // do with each when the app is next opened; removing one here
@@ -1105,10 +1202,10 @@ impl Jobs {
                 }
             }
         }
-        if !self.running.is_empty() {
+        if self.holding_quit() > 0 {
             log::warn!(
                 "quit: {} left unfinished",
-                format::count(self.running.len(), "job")
+                format::count(self.holding_quit(), "job")
             );
         }
     }
@@ -1161,6 +1258,8 @@ impl Jobs {
             progress,
             at: Instant::now(),
             dismissed: false,
+            run: None,
+            kept: false,
         });
         if ending == Ending::Done {
             // Let the notice go once it has been read.
@@ -1202,6 +1301,9 @@ impl Jobs {
 
 /// How often running jobs are redrawn.
 const TICK: Duration = Duration::from_millis(100);
+/// How long a launch waits for a worker that has just started to write
+/// its run down.
+const STARTING: Duration = Duration::from_secs(5);
 /// How long Stop and Quit waits for jobs to stop before quitting anyway.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -1212,13 +1314,16 @@ pub fn request_quit(cx: &mut App) {
     let jobs = Jobs::global(cx);
     let (running, asking, quitting) = {
         let jobs = jobs.read(cx);
-        (jobs.running.len(), jobs.asking_to_quit, jobs.quitting)
+        (jobs.holding_quit(), jobs.asking_to_quit, jobs.quitting)
     };
     if asking || quitting {
         return;
     }
     if running == 0 {
-        log::info!("quit");
+        match jobs.read(cx).reencoding() {
+            Some(_) => log::info!("quit; the re-encode goes on"),
+            None => log::info!("quit"),
+        }
         cx.quit();
         return;
     }
@@ -1264,63 +1369,183 @@ pub fn request_quit(cx: &mut App) {
     .detach();
 }
 
-/// At launch: when the re-encode queue holds files from before, asks
-/// whether to carry on with them. A file that was being encoded starts
-/// again; one already encoded is only brought back and swapped in.
-pub fn offer_to_carry_on(cx: &mut App) {
+/// At launch: follows the re-encode its worker is still doing, as it was
+/// left; says how one that ended while Seer was closed went, until that
+/// is dismissed; and when the queue holds files nothing is doing (a crash,
+/// a logout, a disk that was away), asks whether to carry on with them. A
+/// file that was being encoded starts again; one already encoded is only
+/// brought back and swapped in.
+pub fn take_up_at_launch(cx: &mut App) {
     let jobs = Jobs::global(cx);
     let Some(queue) = jobs.read(cx).queue.clone() else {
         return;
     };
     cx.spawn(async move |cx| {
         let reader = queue.clone();
-        let waiting = cx
-            .background_spawn(async move { reader.unfinished().map_or(0, |entries| entries.len()) })
+        let (going, latest, waiting, pace) = cx
+            .background_spawn(async move {
+                let lock = worker::lock_file();
+                let going = match seer_core::worker::end_interrupted(&reader, &lock) {
+                    Ok(idle) => !idle,
+                    Err(e) => {
+                        log::warn!("re-encode queue: {e:#}");
+                        false
+                    }
+                };
+                let latest_run = || {
+                    reader.latest_run().unwrap_or_else(|e| {
+                        log::warn!("re-encode queue: {e:#}");
+                        None
+                    })
+                };
+                // A worker that has just started writes its run down a
+                // moment after it takes the lock.
+                let mut latest = latest_run();
+                let waited = Instant::now();
+                while going
+                    && latest.as_ref().is_none_or(|run| run.ended.is_some())
+                    && waited.elapsed() < STARTING
+                    && seer_core::worker::running(&lock)
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                    latest = latest_run();
+                }
+                let unfinished = reader.unfinished().unwrap_or_default();
+                let pace = unfinished
+                    .first()
+                    .and_then(|entry| reader.paces().remove(&entry.recipe.encoder))
+                    .unwrap_or_default();
+                (going, latest, unfinished.len(), pace)
+            })
             .await;
-        if waiting == 0 {
+        let Some(latest) = latest.filter(|run| !going || run.ended.is_none()) else {
+            // A worker that is running has the queue in hand.
+            if !going {
+                offer_to_carry_on(waiting, queue, cx).await;
+            }
+            return;
+        };
+        if latest.ended.is_none() {
+            // Going, since one cut off has just been ended.
+            if going && !latest.files.is_empty() {
+                log::info!("re-encode: following run {} from before", latest.id);
+                cx.update(|cx| {
+                    jobs.update(cx, |jobs, cx| {
+                        jobs.carrying_on = true;
+                        let files = latest.files.clone();
+                        jobs.start_reencode(queue, files, Some(&latest), pace, cx);
+                    })
+                });
+            }
             return;
         }
-        let message = match waiting {
-            1 => "Carry on re-encoding 1 video?".to_owned(),
-            n => format!("Carry on re-encoding {n} videos?"),
-        };
-        let detail = "Seer was closed before it finished. Nothing is lost: an encode that                       was cut short starts again, and a finished one is only put in place.                       Not Now keeps them for the next re-encode.";
-        let answer = cx.update(|cx| {
-            let window = cx
-                .active_window()
-                .or_else(|| cx.windows().into_iter().next())?;
-            window
-                .update(cx, |_, window, cx| {
-                    window.prompt(
-                        PromptLevel::Info,
-                        &message,
-                        Some(detail),
-                        &["Carry On", "Not Now", "Remove from Queue"],
-                        cx,
-                    )
-                })
-                .ok()
+        let carry_on = cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| match latest.seen {
+                true => false,
+                false => jobs.tell_of(&latest, cx),
+            })
         });
-        let Some(answer) = answer else {
-            return;
-        };
-        match answer.await {
-            Ok(0) => cx.update(|cx| {
-                jobs.update(cx, |jobs, cx| jobs.carry_on_reencoding(cx));
-            }),
-            Ok(2) => {
-                log::info!("re-encode queue: {waiting} removed at launch");
-                cx.background_spawn(async move {
-                    for entry in queue.unfinished().unwrap_or_default() {
-                        queue.forget(entry.id).ok();
-                    }
-                })
-                .await;
-            }
-            _ => {}
+        // A receipt that stopped short offers Carry On itself.
+        if !carry_on {
+            offer_to_carry_on(waiting, queue, cx).await;
         }
     })
     .detach();
+}
+
+impl Jobs {
+    /// Keeps how `run`, which ended while Seer was closed, went, until it
+    /// is dismissed. Says whether it offers to carry on with what it left.
+    fn tell_of(&mut self, run: &Run, cx: &mut Context<Self>) -> bool {
+        let Some(first) = run.files.first() else {
+            return false;
+        };
+        let outcome = run.outcome.clone().unwrap_or_default();
+        let count = run.files.len();
+        let (ending, mut summary) = ending(Kind::Reencode, &outcome, count, &folder_name(first));
+        if run.saved > 0 {
+            summary = format!("{summary}, saved {}", format::size(run.saved));
+        }
+        log::info!(
+            "re-encode: run {} ended while Seer was closed: {summary}",
+            run.id
+        );
+        let progress = Arc::new(Progress::default());
+        if let Some(snapshot) = &run.progress {
+            progress.restore(snapshot);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.finished.push(Finished {
+            id,
+            kind: Kind::Reencode,
+            ending,
+            summary: summary.into(),
+            progress,
+            at: Instant::now(),
+            dismissed: false,
+            run: Some(run.id),
+            kept: true,
+        });
+        cx.notify();
+        ending != Ending::Done
+    }
+}
+
+/// When the re-encode queue holds `waiting` files nothing is doing, asks
+/// whether to carry on with them.
+async fn offer_to_carry_on(waiting: usize, queue: Arc<Queue>, cx: &mut AsyncApp) {
+    if waiting == 0 {
+        return;
+    }
+    let message = match waiting {
+        1 => "Carry on re-encoding 1 video?".to_owned(),
+        n => format!("Carry on re-encoding {n} videos?"),
+    };
+    let detail = "The last re-encode stopped before it finished. Nothing is lost: an \
+                  encode that was cut short starts again, and a finished one is only \
+                  put in place. Not Now keeps them for the next re-encode.";
+    let answer = cx.update(|cx| {
+        let window = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next())?;
+        window
+            .update(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    &message,
+                    Some(detail),
+                    &["Carry On", "Not Now", "Remove from Queue"],
+                    cx,
+                )
+            })
+            .ok()
+    });
+    let Some(answer) = answer else {
+        return;
+    };
+    match answer.await {
+        Ok(0) => cx.update(|cx| {
+            Jobs::global(cx).update(cx, |jobs, cx| jobs.carry_on_reencoding(cx));
+        }),
+        Ok(2) => {
+            cx.background_spawn(async move {
+                // Held throughout, so no worker takes up what is removed.
+                match seer_core::worker::Lock::take(&worker::lock_file()) {
+                    Ok(Some(_lock)) => {
+                        log::info!("re-encode queue: {waiting} removed at launch");
+                        for entry in queue.unfinished().unwrap_or_default() {
+                            queue.forget(entry.id).ok();
+                        }
+                    }
+                    Ok(None) => log::warn!("re-encode queue: a worker is running; nothing removed"),
+                    Err(e) => log::warn!("re-encode queue: {e}"),
+                }
+            })
+            .await;
+        }
+        _ => {}
+    }
 }
 
 /// Whether the window may close now. It is the app's only window, so
@@ -1328,7 +1553,7 @@ pub fn offer_to_carry_on(cx: &mut App) {
 pub fn window_may_close(cx: &mut App) -> bool {
     let jobs = Jobs::global(cx);
     let jobs = jobs.read(cx);
-    if jobs.quitting || jobs.running.is_empty() {
+    if jobs.quitting || jobs.holding_quit() == 0 {
         return true;
     }
     cx.defer(request_quit);
