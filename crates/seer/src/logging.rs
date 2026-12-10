@@ -46,10 +46,10 @@ impl log::Log for FileLog {
     }
 }
 
-/// Starts the log and records panics in it, as `who` (Seer, or its
-/// re-encode worker, which writes to the same file). Without a place to
-/// write, Seer runs without one.
-pub fn init(who: &str) {
+/// Starts the log and records panics in it. Seer and its re-encode
+/// worker write to the same file. Without a place to write, Seer runs
+/// without one.
+pub fn init() {
     let Some(path) = crate::platform::log_file() else {
         return;
     };
@@ -83,6 +83,11 @@ pub fn init(who: &str) {
         log::logger().flush();
         earlier(info);
     }));
+}
+
+/// Writes down that `who` (Seer, or its re-encode worker) has started. A
+/// worker the system started for nothing says nothing.
+pub fn started(who: &str) {
     log::info!(
         "{who} {} started (process {})",
         env!("CARGO_PKG_VERSION"),

@@ -21,7 +21,9 @@
 //! [`Run`], kept in the same database: its files, how far it has got, how
 //! it ended, and what the app has asked of it (pause, end after the file
 //! in hand, stop). The app reads it to show the run, and the worker reads
-//! what is asked.
+//! what is asked. The app asks for a worker through the database too
+//! ([`Queue::ask_for_worker`]), so the worker that starts, or one already
+//! running, knows it was wanted.
 
 use crate::bitrate::Cancelled;
 use crate::job::{self, ItemStatus, Outcome, Progress, Snapshot};
@@ -190,18 +192,40 @@ impl Queue {
                  pause    INTEGER NOT NULL DEFAULT 0,
                  finish   INTEGER NOT NULL DEFAULT 0,
                  stop     INTEGER NOT NULL DEFAULT 0,
-                 seen     INTEGER NOT NULL DEFAULT 0
+                 seen     INTEGER NOT NULL DEFAULT 0,
+                 cut      INTEGER NOT NULL DEFAULT 0,
+                 away     TEXT,
+                 ask      INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS asks (
+                 id    INTEGER PRIMARY KEY CHECK (id = 1),
+                 asked INTEGER NOT NULL DEFAULT 0,
+                 taken INTEGER NOT NULL DEFAULT 0
              );",
         )?;
-        // A queue written before the encode was timed gains the columns.
-        for column in ["estimate", "took"] {
+        // Written only when missing: opening the queue writes nothing, so
+        // it doesn't wait on a worker that is writing.
+        let asks: i64 = db.query_row("SELECT COUNT(*) FROM asks", [], |row| row.get(0))?;
+        if asks == 0 {
+            db.execute("INSERT OR IGNORE INTO asks (id) VALUES (1)", [])?;
+        }
+        // A queue written before the encode was timed, or before a run
+        // said why it ended, gains the columns.
+        let columns = [
+            ("queue", "estimate", "INTEGER"),
+            ("queue", "took", "INTEGER"),
+            ("runs", "cut", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "away", "TEXT"),
+            ("runs", "ask", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (table, column, kind) in columns {
             let has: bool = db.query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('queue') WHERE name = ?1",
-                [column],
+                "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
                 |row| row.get(0),
             )?;
             if !has {
-                db.execute_batch(&format!("ALTER TABLE queue ADD COLUMN {column} INTEGER"))?;
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
         Ok(Queue { db: Mutex::new(db) })
@@ -418,25 +442,42 @@ impl Queue {
     }
 
     /// Writes down that run `id` has ended, as `progress` and `outcome`
-    /// say, its files having come out `saved` bytes smaller.
+    /// say, its files having come out `saved` bytes smaller, and the disks
+    /// it left files waiting for (by [`Volume`] id) `away`.
     pub fn end_run(
         &self,
         id: i64,
         progress: &Snapshot,
         outcome: &Outcome,
         saved: u64,
+        away: &[String],
     ) -> Result<()> {
         self.db().execute(
-            "UPDATE runs SET ended = ?2, progress = ?3, outcome = ?4, saved = ?5 WHERE id = ?1",
+            "UPDATE runs SET ended = ?2, progress = ?3, outcome = ?4, saved = ?5, away = ?6
+             WHERE id = ?1",
             params![
                 id,
                 now(),
                 serde_json::to_string(progress)?,
                 serde_json::to_string(outcome)?,
-                saved as i64
+                saved as i64,
+                serde_json::to_string(away)?
             ],
         )?;
         Ok(())
+    }
+
+    /// The disks (by [`Volume`] id) that unfinished files are waiting for.
+    pub fn away(&self) -> Result<Vec<String>> {
+        let mut away: Vec<String> = self
+            .unfinished()?
+            .into_iter()
+            .filter(|entry| entry.location().is_none())
+            .map(|entry| entry.volume)
+            .collect();
+        away.sort();
+        away.dedup();
+        Ok(away)
     }
 
     /// Ends every run still written down as going: what a worker that was
@@ -458,7 +499,9 @@ impl Queue {
                 cancelled: true,
             };
             log::warn!("re-encode queue: run {} was cut off", run.id);
-            self.end_run(run.id, &progress, &outcome, run.saved)?;
+            self.end_run(run.id, &progress, &outcome, run.saved, &[])?;
+            self.db()
+                .execute("UPDATE runs SET cut = 1 WHERE id = ?1", [run.id])?;
         }
         Ok(())
     }
@@ -472,11 +515,20 @@ impl Queue {
         Ok(self.runs_where("id = (SELECT MAX(id) FROM runs)")?.pop())
     }
 
+    /// The `count` runs begun last, the latest first.
+    pub fn latest_runs(&self, count: usize) -> Result<Vec<Run>> {
+        let mut runs = self.runs_where(&format!(
+            "id IN (SELECT id FROM runs ORDER BY id DESC LIMIT {count})"
+        ))?;
+        runs.reverse();
+        Ok(runs)
+    }
+
     fn runs_where(&self, condition: &str) -> Result<Vec<Run>> {
         let db = self.db();
         let mut query = db.prepare(&format!(
             "SELECT id, pid, started, ended, files, progress, outcome, saved, pause, finish,
-                    stop, seen
+                    stop, seen, cut, away, ask
              FROM runs WHERE {condition} ORDER BY id"
         ))?;
         let rows = query.query_map([], read_run)?;
@@ -514,6 +566,62 @@ impl Queue {
             .execute("UPDATE runs SET seen = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
+
+    /// Asks for a worker to run through the queue, as the app does before
+    /// it starts one. Gives the ask's number, for [`Queue::taken`].
+    pub fn ask_for_worker(&self) -> Result<i64> {
+        let db = self.db();
+        db.execute("UPDATE asks SET asked = asked + 1 WHERE id = 1", [])?;
+        Ok(db.query_row("SELECT asked FROM asks WHERE id = 1", [], |row| row.get(0))?)
+    }
+
+    /// The number of the latest ask, and of the latest one taken up.
+    pub fn asks(&self) -> Result<(i64, i64)> {
+        Ok(self
+            .db()
+            .query_row("SELECT asked, taken FROM asks WHERE id = 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
+    }
+
+    /// Writes down that run `id` takes up the asks up to `ask`, as the
+    /// worker does once the run has begun: a worker cut off before then
+    /// leaves the ask for the next.
+    pub fn take_asks(&self, id: i64, ask: i64) -> Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE runs SET ask = ?2 WHERE id = ?1", [id, ask])?;
+        tx.execute("UPDATE asks SET taken = MAX(taken, ?1) WHERE id = 1", [ask])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes back the ask numbered `ask` and those before it, as the app
+    /// does when the person stopped the run it followed for it: no run is
+    /// to begin for them.
+    pub fn withdraw(&self, ask: i64) -> Result<()> {
+        self.db()
+            .execute("UPDATE asks SET taken = MAX(taken, ?1) WHERE id = 1", [ask])?;
+        Ok(())
+    }
+
+    /// Whether an ask is waiting for a worker to take it up.
+    pub fn asks_waiting(&self) -> Result<bool> {
+        Ok(self
+            .db()
+            .query_row("SELECT taken < asked FROM asks WHERE id = 1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Whether the ask numbered `ask` has been taken up by a worker.
+    pub fn taken(&self, ask: i64) -> Result<bool> {
+        Ok(self
+            .db()
+            .query_row("SELECT taken >= ?1 FROM asks WHERE id = 1", [ask], |row| {
+                row.get(0)
+            })?)
+    }
 }
 
 /// How long one process waits for the other to finish writing.
@@ -542,6 +650,22 @@ pub struct Run {
     pub asked: Asked,
     /// Whether the person has seen how it ended.
     pub seen: bool,
+    /// Whether its worker was cut off without warning (a crash, a power
+    /// cut), so it was ended by whoever found it.
+    pub cut: bool,
+    /// The disks (by [`Volume`] id) it left files waiting for, or found
+    /// away as it began.
+    pub away: Vec<String>,
+    /// The latest of the app's asks it took up ([`Queue::ask_for_worker`]).
+    pub ask: i64,
+}
+
+impl Run {
+    /// Whether the person stopped or paused it, so that only they take it
+    /// up again.
+    pub fn held_by_person(&self) -> bool {
+        self.asked.pause || self.asked.finish || self.asked.stop
+    }
 }
 
 /// What the app has asked of a run.
@@ -575,6 +699,9 @@ fn read_run(row: &rusqlite::Row) -> rusqlite::Result<Run> {
             stop: row.get(10)?,
         },
         seen: row.get(11)?,
+        cut: row.get(12)?,
+        away: json(row.get(13)?).unwrap_or_default(),
+        ask: row.get(14)?,
     })
 }
 
@@ -1587,6 +1714,33 @@ mod tests {
                 expected: 600.
             })
         );
+    }
+
+    #[test]
+    fn runs_from_before_gain_why_they_ended() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runs (
+                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                 pid      INTEGER NOT NULL,
+                 started  INTEGER NOT NULL,
+                 ended    INTEGER,
+                 files    TEXT NOT NULL,
+                 progress TEXT,
+                 outcome  TEXT,
+                 saved    INTEGER NOT NULL DEFAULT 0,
+                 pause    INTEGER NOT NULL DEFAULT 0,
+                 finish   INTEGER NOT NULL DEFAULT 0,
+                 stop     INTEGER NOT NULL DEFAULT 0,
+                 seen     INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO runs (pid, started, ended, files) VALUES (1, 0, 5, '[]');",
+        )
+        .unwrap();
+        let queue = Queue::with(db).unwrap();
+        let run = queue.latest_run().unwrap().unwrap();
+        assert_eq!((run.ended, run.cut, run.away), (Some(5), false, Vec::new()));
+        assert_eq!(queue.ask_for_worker().unwrap(), 1);
     }
 
     #[test]

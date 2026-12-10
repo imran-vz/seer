@@ -49,6 +49,30 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature, enough to run locally. Distribution needs a Developer ID.
+# The re-encode worker as a launch agent, registered by the app the first
+# time a re-encode starts: launchd starts it at login, as disks are
+# mounted, and again if it crashed (any exit but 0), and it carries on with
+# a run that was cut short. The app finds it by its name, <label>.plist.
+mkdir -p "$APP/Contents/Library/LaunchAgents"
+cat > "$APP/Contents/Library/LaunchAgents/codes.imran.seer.worker.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>codes.imran.seer.worker</string>
+    <key>BundleProgram</key><string>Contents/MacOS/seer</string>
+    <key>ProgramArguments</key>
+    <array><string>seer</string><string>--reencode-worker</string></array>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>codes.imran.seer</string></array>
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
+    <key>StartOnMount</key><true/>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signature, enough to run locally. Distribution needs a Developer ID,
+# and an ad-hoc build registers its launch agent again whenever it changes.
 codesign --force --sign - "$APP" >/dev/null 2>&1
 echo "Built $APP ($VERSION)"

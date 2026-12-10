@@ -31,10 +31,10 @@ use workspace::Workspace;
 fn main() {
     // `seer --reencode-worker` is the re-encode worker, with no window.
     let worker = std::env::args_os().nth(1).as_deref() == Some(worker::FLAG.as_ref());
-    logging::init(match worker {
-        true => "Re-encode worker",
-        false => "Seer",
-    });
+    logging::init();
+    if !worker {
+        logging::started("Seer");
+    }
     if let Err(e) = seer_core::init() {
         log::error!("could not start FFmpeg: {e:#}");
         eprintln!("Seer could not start FFmpeg: {e:#}");

@@ -2,12 +2,18 @@
 //! re-encode queue, so that quitting the app, or the app crashing, leaves
 //! the re-encode going.
 //!
-//! The app starts the worker ([`spawn`]), detached from itself, and the
+//! A worker is started by the app, which asks for it in the database
+//! ([`Queue::ask_for_worker`]) and then starts it ([`spawn`], detached
+//! from itself, or through the system), or by the system itself: at
+//! login, when a disk is mounted, or again after a worker crashed. The
 //! worker [`serve`]s: it takes the worker lock, works through the queue as
-//! one [`Run`], writes down how far it has got every moment, and reads what
-//! the app asks of it (pause, end after the file in hand, stop). The app
-//! [`follow`]s the run from the same database, into a `Progress` of its
-//! own, whether it started the run or found it going when it opened.
+//! one [`Run`] for each ask, writes down how far it has got every moment,
+//! and reads what the app asks of it (pause, end after the file in hand,
+//! stop). One the app didn't ask for carries on only with what was left
+//! by a run that didn't end of its own accord or waited for a disk that is
+//! back ([`resumable`]); otherwise it ends at once, writing nothing. The
+//! app [`follow`]s the run from the same database, into a `Progress` of
+//! its own, whether it started the run or found it going.
 //!
 //! The lock says whether a worker is running: the system lets go of it
 //! when the worker ends, however it ends. At most one worker holds it.
@@ -38,6 +44,10 @@ const LOCK_WAIT: Duration = match cfg!(test) {
 
 /// How long the app waits for a worker it started to begin its run.
 pub const START_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a worker waiting for the app to finish rewriting files looks
+/// again.
+const TURN_EVERY: Duration = Duration::from_millis(500);
 
 /// How often the app checks that the worker it follows is still there.
 const ALIVE_EVERY: Duration = Duration::from_secs(2);
@@ -111,30 +121,153 @@ pub fn stop_on_signals() -> &'static AtomicBool {
 
 /// Works through the re-encode queue as the worker: takes the lock at
 /// `lock`, ends any run a worker that was cut off left going, and runs
-/// once through what is unfinished, writing down how far it has got every
-/// `every`. Stops, as if asked to, once `signalled` is set. Gives the
-/// run's id, or `None` when another worker holds the lock.
+/// through what is unfinished while an ask is waiting or the run before is
+/// [`resumable`]; writing down how far each run has got every moment.
+/// Each run waits for the rewrite turn at `turn`, which the app holds
+/// while it rewrites files itself. Stops, as if asked to, once
+/// `signalled` is set. `began` is called before the first run, if there
+/// is one. Gives the last run's id, or `None` when it ran none (another
+/// worker held the lock, or there was nothing to do).
 pub fn serve(
     queue: &Queue,
     workplace: &Workplace,
     lock: &Path,
+    turn: &Path,
     signalled: &AtomicBool,
     every: Duration,
+    began: impl FnOnce(),
 ) -> Result<Option<i64>> {
-    let Some(_lock) = Lock::wait(lock, LOCK_WAIT)? else {
-        log::info!("re-encode worker: another is running");
+    let mut began = Some(began);
+    let mut last = None;
+    loop {
+        let Some(held) = Lock::wait(lock, LOCK_WAIT)? else {
+            // The one holding it takes up what was asked before it ends.
+            log::info!("re-encode worker: another is running");
+            return Ok(last);
+        };
+        loop {
+            queue.end_interrupted()?;
+            // Read before the queue is, so that files queued with the ask
+            // are in the run that takes it up.
+            let (asked, taken) = queue.asks()?;
+            let why = match asked > taken {
+                true => Some("asked for"),
+                // After a run of its own, only files whose disk came back
+                // while it ran are carried on with.
+                false => resumable(queue)?,
+            };
+            let Some(why) = why else {
+                break;
+            };
+            if let Some(began) = began.take() {
+                began();
+            }
+            let Some(_turn) = take_turn(turn, signalled)? else {
+                return Ok(last);
+            };
+            last = Some(run_once(queue, workplace, signalled, every, why, asked)?);
+            if signalled.load(Ordering::Relaxed) {
+                return Ok(last);
+            }
+        }
+        drop(held);
+        // An ask written as the lock was let go would find this worker
+        // holding it and leave it to this one, so it is looked for again.
+        if !queue.asks_waiting()? {
+            return Ok(last);
+        }
+    }
+}
+
+/// Takes the rewrite turn at `turn`, waiting for as long as the app is
+/// rewriting files; `None` if `signalled` is set meanwhile.
+fn take_turn(turn: &Path, signalled: &AtomicBool) -> Result<Option<Lock>> {
+    let mut said = false;
+    loop {
+        if let Some(lock) = Lock::take(turn)? {
+            return Ok(Some(lock));
+        }
+        if signalled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if !said {
+            said = true;
+            log::info!("re-encode worker: waiting for Seer to finish rewriting files");
+        }
+        std::thread::sleep(TURN_EVERY);
+    }
+}
+
+/// Why a worker the app didn't ask for should carry on, if it should: the
+/// latest run left files whose disks are here, and it was cut off or
+/// stopped by the system (logging out), or it waited for a disk that is
+/// back. Never a run the person stopped or paused, nor after two runs in
+/// a row were cut off, which would happen again: those wait for the app.
+pub fn resumable(queue: &Queue) -> Result<Option<&'static str>> {
+    let runs = queue.latest_runs(2)?;
+    let Some(latest) = runs.first() else {
         return Ok(None);
     };
-    queue.end_interrupted()?;
+    if latest.held_by_person() || latest.ended.is_none() {
+        return Ok(None);
+    }
+    if runs.len() == 2 && runs.iter().all(|run| run.cut) {
+        log::warn!(
+            "re-encode worker: runs {} and {} were both cut off; left for Seer",
+            runs[1].id,
+            latest.id
+        );
+        return Ok(None);
+    }
+    let here: Vec<_> = queue
+        .unfinished()?
+        .into_iter()
+        .filter(|entry| entry.location().is_some())
+        .collect();
+    if here.is_empty() {
+        return Ok(None);
+    }
+    let stopped = latest
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.cancelled);
+    Ok(if latest.cut {
+        Some("carrying on after run cut off")
+    } else if stopped {
+        Some("carrying on after run stopped by the system")
+    } else if here.iter().any(|entry| latest.away.contains(&entry.volume)) {
+        Some("a disk it waited for is back")
+    } else {
+        None
+    })
+}
+
+/// One run through the queue, as [`serve`] does it, for `why`, taking up
+/// the asks up to `asked`. Gives its id.
+fn run_once(
+    queue: &Queue,
+    workplace: &Workplace,
+    signalled: &AtomicBool,
+    every: Duration,
+    why: &str,
+    asked: i64,
+) -> Result<i64> {
     let entries = queue.unfinished()?;
+    // Disks away as it begins, whose files are passed over: if one comes
+    // back while it runs, the next run takes them up.
+    let mut away = queue.away().unwrap_or_else(|e| {
+        log::warn!("re-encode worker: {e:#}");
+        Vec::new()
+    });
     let ids: Vec<i64> = entries.iter().map(|entry| entry.id).collect();
     let paths: Vec<_> = entries
         .iter()
         .map(|entry| entry.location().unwrap_or_else(|| entry.path.clone()))
         .collect();
     let id = queue.begin_run(std::process::id(), &paths)?;
+    queue.take_asks(id, asked)?;
     log::info!(
-        "re-encode worker: run {id} began, {}",
+        "re-encode worker: run {id} began ({why}), {}",
         crate::format::count(paths.len(), "video")
     );
     let progress = Progress::default();
@@ -182,7 +315,13 @@ pub fn serve(
         outcome
     });
     let saved = queue.saved(&ids);
-    queue.end_run(id, &progress.snapshot(), &outcome, saved)?;
+    away.extend(queue.away().unwrap_or_else(|e| {
+        log::warn!("re-encode worker: {e:#}");
+        Vec::new()
+    }));
+    away.sort();
+    away.dedup();
+    queue.end_run(id, &progress.snapshot(), &outcome, saved, &away)?;
     log::info!(
         "re-encode worker: run {id} ended: {} done, {} not, saved {}{}",
         outcome.done,
@@ -190,7 +329,7 @@ pub fn serve(
         crate::format::size(saved),
         if outcome.cancelled { ", stopped" } else { "" }
     );
-    Ok(Some(id))
+    Ok(id)
 }
 
 /// Which run the app follows.
@@ -198,8 +337,9 @@ pub fn serve(
 pub enum Target {
     /// One it found going.
     Run(i64),
-    /// The one a worker it has just started will begin: the first begun
-    /// after the run of this id (or after none), or one that is going.
+    /// The one a worker it has just asked for will begin: the first begun
+    /// after the run of this id (or after none), or one going meanwhile
+    /// (begun, say, by a worker the system started as a disk came back).
     After(Option<i64>),
 }
 
@@ -241,6 +381,9 @@ pub fn follow(
         {
             id = match queue.latest_run() {
                 Ok(Some(run)) if Some(run.id) > after => Some(run.id),
+                // Going only while its worker holds the lock: one cut off
+                // is not taken for it.
+                Ok(Some(run)) if run.ended.is_none() && running(lock) => Some(run.id),
                 Ok(_) => None,
                 Err(e) => {
                     log::warn!("re-encode: {e:#}");
@@ -438,6 +581,7 @@ mod tests {
         queue: Queue,
         workplace: Workplace,
         lock: PathBuf,
+        turn: PathBuf,
         originals: Vec<PathBuf>,
     }
 
@@ -469,6 +613,7 @@ mod tests {
             queue,
             workplace: Workplace { folder, reserve: 0 },
             lock: root.join("worker.lock"),
+            turn: root.join("rewrite.lock"),
             originals,
             _dir: dir,
         }
@@ -490,13 +635,46 @@ mod tests {
         assert!(!running(&f.lock));
     }
 
+    /// Serves as a worker would, with nothing signalled.
+    fn serve_now(f: &Fixture) -> Option<i64> {
+        let stop = AtomicBool::new(false);
+        serve(
+            &f.queue,
+            &f.workplace,
+            &f.lock,
+            &f.turn,
+            &stop,
+            EVERY,
+            || {},
+        )
+        .unwrap()
+    }
+
+    /// Writes down a run over the fixture's files that ended as `outcome`
+    /// says, with `asked` asked of it, done to nothing.
+    fn ended_run(f: &Fixture, outcome: Outcome, asked: Asked, away: &[String]) -> i64 {
+        let id = f.queue.begin_run(1, &f.originals).unwrap();
+        f.queue.ask(id, asked).unwrap();
+        let shown = Progress::default();
+        shown.list(&f.originals);
+        f.queue
+            .end_run(id, &shown.snapshot(), &outcome, 0, away)
+            .unwrap();
+        id
+    }
+
+    fn stopped() -> Outcome {
+        Outcome {
+            cancelled: true,
+            ..Outcome::default()
+        }
+    }
+
     #[test]
     fn a_run_is_written_down_from_beginning_to_end() {
         let f = fixture();
-        let stop = AtomicBool::new(false);
-        let id = serve(&f.queue, &f.workplace, &f.lock, &stop, EVERY)
-            .unwrap()
-            .expect("the lock was free");
+        f.queue.ask_for_worker().unwrap();
+        let id = serve_now(&f).expect("the lock was free");
         // Another process reads it as the app would.
         let queue = Queue::open(&f.file).unwrap();
         let run = queue.run(id).unwrap().unwrap();
@@ -521,24 +699,29 @@ mod tests {
         let f = fixture();
         let _held = Lock::take(&f.lock).unwrap().unwrap();
         // Waits for the lock first; not for long here.
-        let queue = &f.queue;
-        let stop = AtomicBool::new(false);
-        let served = std::thread::scope(|scope| {
-            let waiting =
-                scope.spawn(|| serve(queue, &f.workplace, &f.lock, &stop, EVERY).unwrap());
-            waiting.join().unwrap()
-        });
-        assert_eq!(served, None);
+        f.queue.ask_for_worker().unwrap();
+        assert_eq!(serve_now(&f), None);
         assert_eq!(f.queue.latest_run().unwrap(), None);
+        // The ask is left for the one running.
+        assert!(f.queue.asks_waiting().unwrap());
     }
 
     #[test]
     fn a_run_asked_to_stop_begins_nothing() {
         let f = fixture();
+        f.queue.ask_for_worker().unwrap();
         let signalled = AtomicBool::new(true);
-        let id = serve(&f.queue, &f.workplace, &f.lock, &signalled, EVERY)
-            .unwrap()
-            .unwrap();
+        let id = serve(
+            &f.queue,
+            &f.workplace,
+            &f.lock,
+            &f.turn,
+            &signalled,
+            EVERY,
+            || {},
+        )
+        .unwrap()
+        .unwrap();
         let run = f.queue.run(id).unwrap().unwrap();
         assert!(run.outcome.unwrap().cancelled);
         assert!(
@@ -593,7 +776,7 @@ mod tests {
                 cancelled: true,
             };
             f.queue
-                .end_run(id, &shown.snapshot(), &outcome, 99)
+                .end_run(id, &shown.snapshot(), &outcome, 99, &[])
                 .unwrap();
             drop(held);
             following.join().unwrap()
@@ -602,6 +785,41 @@ mod tests {
         assert_eq!(followed.saved, 99);
         assert!(followed.outcome.cancelled);
         assert_eq!(progress.items(0, 1)[0].stage, Item::Done);
+    }
+
+    #[test]
+    fn the_app_asking_for_a_worker_follows_a_run_already_going() {
+        let f = fixture();
+        let held = Lock::take(&f.lock).unwrap().unwrap();
+        let id = f.queue.begin_run(1, &f.originals).unwrap();
+        let shown = Progress::default();
+        shown.list(&f.originals);
+        f.queue.record(id, &shown.snapshot()).unwrap();
+        let progress = Progress::default();
+        let followed = std::thread::scope(|scope| {
+            let following = scope.spawn(|| {
+                follow(
+                    &f.queue,
+                    &f.lock,
+                    Target::After(Some(id)),
+                    &progress,
+                    &Controls::default(),
+                    Duration::from_millis(10),
+                    START_WAIT,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while progress.detail().items != 2 {
+                assert!(Instant::now() < deadline, "never followed");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            f.queue
+                .end_run(id, &shown.snapshot(), &Outcome::default(), 0, &[])
+                .unwrap();
+            drop(held);
+            following.join().unwrap()
+        });
+        assert_eq!(followed.run, Some(id));
     }
 
     #[test]
@@ -646,5 +864,148 @@ mod tests {
         );
         assert_eq!(followed.run, None);
         assert!(followed.outcome.failed[0].1.contains("didn’t start"));
+    }
+
+    #[test]
+    fn a_worker_no_one_asked_for_ends_at_once_with_nothing_to_carry_on() {
+        let f = fixture();
+        assert_eq!(serve_now(&f), None);
+        assert_eq!(f.queue.latest_run().unwrap(), None, "nothing written");
+        // A run that ended of its own accord is not begun again.
+        let id = ended_run(&f, Outcome::default(), Asked::default(), &[]);
+        assert_eq!(serve_now(&f), None);
+        assert_eq!(f.queue.latest_run().unwrap().unwrap().id, id);
+    }
+
+    #[test]
+    fn a_worker_no_one_asked_for_leaves_what_the_person_stopped_or_paused() {
+        for asked in [
+            Asked {
+                stop: true,
+                ..Asked::default()
+            },
+            Asked {
+                finish: true,
+                ..Asked::default()
+            },
+            Asked {
+                pause: true,
+                ..Asked::default()
+            },
+        ] {
+            let f = fixture();
+            let id = ended_run(&f, stopped(), asked, &[]);
+            assert_eq!(serve_now(&f), None, "{asked:?}");
+            assert_eq!(f.queue.latest_run().unwrap().unwrap().id, id);
+        }
+    }
+
+    #[test]
+    fn a_worker_no_one_asked_for_carries_on_after_logging_out_or_a_crash() {
+        // Stopped by the system: logging out.
+        let f = fixture();
+        let before = ended_run(&f, stopped(), Asked::default(), &[]);
+        let id = serve_now(&f).expect("carried on");
+        assert!(id > before);
+        assert_eq!(f.queue.unfinished().unwrap(), Vec::new());
+
+        // Cut off: a crash, the worker's run still going.
+        let f = fixture();
+        let before = f.queue.begin_run(1, &f.originals).unwrap();
+        let id = serve_now(&f).expect("carried on");
+        assert!(id > before);
+        assert!(f.queue.run(before).unwrap().unwrap().cut);
+        assert_eq!(f.queue.unfinished().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn a_worker_cut_off_twice_running_is_left_for_the_app() {
+        let f = fixture();
+        f.queue.begin_run(1, &f.originals).unwrap();
+        f.queue.end_interrupted().unwrap();
+        let last = f.queue.begin_run(1, &f.originals).unwrap();
+        assert_eq!(serve_now(&f), None);
+        assert!(f.queue.run(last).unwrap().unwrap().cut);
+        assert_eq!(f.queue.unfinished().unwrap().len(), 2);
+        // Asked for, it runs.
+        f.queue.ask_for_worker().unwrap();
+        assert!(serve_now(&f).is_some());
+        assert_eq!(f.queue.unfinished().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn a_worker_no_one_asked_for_takes_up_files_whose_disk_is_back() {
+        let f = fixture();
+        let volume = f.queue.unfinished().unwrap()[0].volume.clone();
+        ended_run(&f, Outcome::default(), Asked::default(), &[volume]);
+        assert!(serve_now(&f).is_some());
+        assert_eq!(f.queue.unfinished().unwrap(), Vec::new());
+        // What a run waits for is written down as it ends: nothing now.
+        assert!(f.queue.latest_run().unwrap().unwrap().away.is_empty());
+    }
+
+    #[test]
+    fn an_ask_written_while_a_worker_runs_is_taken_up_by_it() {
+        let f = fixture();
+        f.queue.ask_for_worker().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut asked = 0;
+        let last = serve(
+            &f.queue,
+            &f.workplace,
+            &f.lock,
+            &f.turn,
+            &stop,
+            EVERY,
+            || {
+                asked = f.queue.ask_for_worker().unwrap();
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(f.queue.taken(asked).unwrap());
+        assert!(!f.queue.asks_waiting().unwrap());
+        assert_eq!(f.queue.latest_runs(5).unwrap().len(), 2);
+        assert_eq!(f.queue.latest_run().unwrap().unwrap().id, last);
+    }
+
+    #[test]
+    fn a_worker_waits_its_turn_while_the_app_rewrites_files() {
+        let f = fixture();
+        f.queue.ask_for_worker().unwrap();
+        let rewriting = Lock::take(&f.turn).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(|| serve_now(&f));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                f.queue.latest_run().unwrap(),
+                None,
+                "began during a rewrite"
+            );
+            drop(rewriting);
+            assert!(serving.join().unwrap().is_some());
+        });
+        assert_eq!(f.queue.unfinished().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn an_ask_is_taken_up_only_once_its_run_has_begun() {
+        let f = fixture();
+        let ask = f.queue.ask_for_worker().unwrap();
+        // A worker cut off before it wrote down that it took the ask.
+        let cut = f.queue.begin_run(1, &f.originals).unwrap();
+        let id = serve_now(&f).expect("the ask was still waiting");
+        assert!(f.queue.run(cut).unwrap().unwrap().cut);
+        assert_eq!(f.queue.run(id).unwrap().unwrap().ask, ask);
+        assert!(f.queue.taken(ask).unwrap());
+    }
+
+    #[test]
+    fn an_ask_taken_back_starts_nothing() {
+        let f = fixture();
+        let ask = f.queue.ask_for_worker().unwrap();
+        f.queue.withdraw(ask).unwrap();
+        assert_eq!(serve_now(&f), None);
+        assert_eq!(f.queue.unfinished().unwrap().len(), 2);
     }
 }

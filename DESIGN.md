@@ -704,13 +704,29 @@ All in `ui.rs`; see its doc comments for signatures.
   Seer shows the re-encode where it is (status bar, popover, Show
   Re-encode) with the same controls. Opened after it ended, the status
   bar keeps its receipt ("Re-encoded 15 videos, saved 212 GB") until it
-  is dismissed. Nothing starts the worker but Seer, so a disk that comes
-  back while Seer is closed waits for Seer to be opened. **It survives
-  being interrupted.** The queue and each file's stage (Waiting,
-  Encoding, Encoded, Copying back, Swapping, Done) are written to
-  SQLite, keyed by the disk's identity and the file's path. When the
-  worker itself was stopped (a crash, logging out), the next launch
-  offers to carry on: a file that was encoding starts again,
+  is dismissed. **The system starts it too.** In the app bundle the
+  worker is also a launch agent, registered the first time a re-encode
+  starts (macOS says Seer added a background item; Login Items in System
+  Settings turns it off, and Seer then starts the worker itself). launchd
+  starts it at login, whenever a disk is mounted, and again after a
+  crash; Seer starts it through launchd too. A worker Seer didn't ask for
+  carries on only after a run that was cut off, stopped by logging out,
+  or left files for a disk that is now back, never one the person
+  stopped or paused, and not after two runs in a row were cut off. With
+  nothing to carry on it ends at once and writes nothing. Seer, open,
+  follows a run the system started, and rewrites of its own wait while
+  a run goes on (they take turns through a lock both share). launchd
+  won't start an agent registered by another build, so Seer registers it
+  again when the system hasn't yet started this build as the agent,
+  never while a worker runs, and again two minutes later if launchd still
+  refuses (it does, at first, after an ad-hoc rebuild); meanwhile Seer
+  starts the worker itself.
+  **It survives being interrupted.** The queue and each file's stage
+  (Waiting, Encoding, Encoded, Copying back, Swapping, Done) are written
+  to SQLite, keyed by the disk's identity and the file's path. When the
+  worker itself was stopped and wasn't carried on (no agent, or cut off
+  twice), the next launch offers to carry on: a file that was encoding
+  starts again,
   one already encoded resumes at its copy back, and a swap cut short is
   finished from whichever file is there. A file changed since it was
   queued is left alone. A disk that goes away holds its files ("Waiting

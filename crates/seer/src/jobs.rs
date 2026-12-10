@@ -19,8 +19,9 @@
 //! file in hand, or to stop. At launch the app follows a re-encode still
 //! going, says how one that ended while it was closed went, and offers
 //! to carry on with what a crash or an unplugged disk left unfinished
-//! ([`take_up_at_launch`], [`Jobs::disk_arrived`]). The computer is kept
-//! awake while it runs. One runs at a time.
+//! ([`take_up_at_launch`], [`Jobs::disk_arrived`]); while open, it follows
+//! a run the system started (`watch`). The computer is kept awake while
+//! it runs. One runs at a time.
 //!
 //! Quitting while jobs run asks first ([`request_quit`]); stopping them
 //! leaves a file being rewritten as it was. A re-encode that has begun is
@@ -854,19 +855,23 @@ impl Jobs {
             let (controls, saved, followed_run) =
                 (controls.clone(), saved.clone(), followed_run.clone());
             move |progress: &Progress| {
+                let mut ask = None;
                 let target = match found {
                     Some(run) => Target::Run(run),
                     None => {
                         let after = queue.latest_run().ok().flatten().map(|run| run.id);
-                        if let Err(e) = worker::start() {
-                            log::error!("re-encode worker: {e}");
-                            return Outcome {
-                                failed: vec![(
-                                    "The re-encode".to_owned(),
-                                    format!("Seer’s encoder didn’t start: {e}"),
-                                )],
-                                ..Outcome::default()
-                            };
+                        match worker::start(&queue) {
+                            Ok(asked) => ask = Some(asked),
+                            Err(e) => {
+                                log::error!("re-encode worker: {e}");
+                                return Outcome {
+                                    failed: vec![(
+                                        "The re-encode".to_owned(),
+                                        format!("Seer’s encoder didn’t start: {e}"),
+                                    )],
+                                    ..Outcome::default()
+                                };
+                            }
                         }
                         Target::After(after)
                     }
@@ -882,6 +887,21 @@ impl Jobs {
                 );
                 saved.store(followed.saved, Ordering::Relaxed);
                 followed_run.store(followed.run.unwrap_or(0), Ordering::Relaxed);
+                // Followed a run already going (one the system started)
+                // that the person then stopped: the ask it was followed for
+                // would begin the encode again.
+                let stopped =
+                    progress.cancelled() || controls.finish_current.load(Ordering::Relaxed);
+                if let (Some(ask), Some(run), true) = (ask, followed.run, stopped) {
+                    let before = queue
+                        .run(run)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|run| run.ask < ask);
+                    if before && let Err(e) = queue.withdraw(ask) {
+                        log::warn!("re-encode queue: {e:#}");
+                    }
+                }
                 followed.outcome
             }
         };
@@ -1065,8 +1085,27 @@ impl Jobs {
         job.queued = false;
         job.started = Some(Instant::now());
         let progress = job.progress.clone();
+        // A rewrite here waits for the re-encode worker's run, which may
+        // have been started by the system, not by this app.
+        let turn = (job.kind.rewrites() && job.kind != Kind::Reencode).then(worker::turn_file);
         job.task = Some(cx.spawn(async move |this, cx| {
-            let outcome = cx.background_spawn(async move { work(&progress) }).await;
+            let outcome = cx
+                .background_spawn(async move {
+                    let _turn = match turn {
+                        Some(turn) => match take_turn(&turn, &progress) {
+                            Some(lock) => lock,
+                            None => {
+                                return Outcome {
+                                    cancelled: true,
+                                    ..Outcome::default()
+                                };
+                            }
+                        },
+                        None => None,
+                    };
+                    work(&progress)
+                })
+                .await;
             this.update(cx, |this, cx| this.complete(id, outcome, cx))
                 .ok();
         }));
@@ -1299,11 +1338,36 @@ impl Jobs {
     }
 }
 
+/// Takes the rewrite turn at `turn` for a rewrite, waiting while the
+/// re-encode worker has it; `None` if the rewrite is stopped meanwhile.
+/// A turn that can't be taken at all (no place for it) is gone without.
+fn take_turn(turn: &Path, progress: &Progress) -> Option<Option<seer_core::worker::Lock>> {
+    loop {
+        match seer_core::worker::Lock::take(turn) {
+            Ok(Some(lock)) => return Some(Some(lock)),
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("rewrite turn: {e}");
+                return Some(None);
+            }
+        }
+        if progress.cancelled() {
+            return None;
+        }
+        std::thread::sleep(TURN_EVERY);
+    }
+}
+
+/// How often a rewrite waiting for the re-encode worker looks again.
+const TURN_EVERY: Duration = Duration::from_millis(250);
+
 /// How often running jobs are redrawn.
 const TICK: Duration = Duration::from_millis(100);
 /// How long a launch waits for a worker that has just started to write
 /// its run down.
 const STARTING: Duration = Duration::from_secs(5);
+/// How often Seer looks for a re-encode the system started.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// How long Stop and Quit waits for jobs to stop before quitting anyway.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -1381,76 +1445,133 @@ pub fn take_up_at_launch(cx: &mut App) {
         return;
     };
     cx.spawn(async move |cx| {
-        let reader = queue.clone();
-        let (going, latest, waiting, pace) = cx
-            .background_spawn(async move {
-                let lock = worker::lock_file();
-                let going = match seer_core::worker::end_interrupted(&reader, &lock) {
-                    Ok(idle) => !idle,
-                    Err(e) => {
-                        log::warn!("re-encode queue: {e:#}");
-                        false
-                    }
-                };
-                let latest_run = || {
-                    reader.latest_run().unwrap_or_else(|e| {
-                        log::warn!("re-encode queue: {e:#}");
-                        None
-                    })
-                };
-                // A worker that has just started writes its run down a
-                // moment after it takes the lock.
-                let mut latest = latest_run();
-                let waited = Instant::now();
-                while going
-                    && latest.as_ref().is_none_or(|run| run.ended.is_some())
-                    && waited.elapsed() < STARTING
-                    && seer_core::worker::running(&lock)
-                {
-                    std::thread::sleep(Duration::from_millis(100));
-                    latest = latest_run();
+        take_up(jobs.clone(), queue.clone(), cx).await;
+        watch(jobs, queue, cx).await;
+    })
+    .detach();
+}
+
+async fn take_up(jobs: Entity<Jobs>, queue: Arc<Queue>, cx: &mut AsyncApp) {
+    let reader = queue.clone();
+    let (going, latest, waiting, pace) = cx
+        .background_spawn(async move {
+            // An agent an earlier build registered is put right first:
+            // the system starts it at login and as disks come back.
+            worker::refresh_agent();
+            let lock = worker::lock_file();
+            let going = match seer_core::worker::end_interrupted(&reader, &lock) {
+                Ok(idle) => !idle,
+                Err(e) => {
+                    log::warn!("re-encode queue: {e:#}");
+                    false
                 }
-                let unfinished = reader.unfinished().unwrap_or_default();
-                let pace = unfinished
+            };
+            let latest_run = || {
+                reader.latest_run().unwrap_or_else(|e| {
+                    log::warn!("re-encode queue: {e:#}");
+                    None
+                })
+            };
+            // A worker that has just started writes its run down a
+            // moment after it takes the lock.
+            let mut latest = latest_run();
+            let waited = Instant::now();
+            while going
+                && latest.as_ref().is_none_or(|run| run.ended.is_some())
+                && waited.elapsed() < STARTING
+                && seer_core::worker::running(&lock)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                latest = latest_run();
+            }
+            let unfinished = reader.unfinished().unwrap_or_default();
+            let pace = unfinished
+                .first()
+                .and_then(|entry| reader.paces().remove(&entry.recipe.encoder))
+                .unwrap_or_default();
+            (going, latest, unfinished.len(), pace)
+        })
+        .await;
+    let Some(latest) = latest.filter(|run| !going || run.ended.is_none()) else {
+        // A worker that is running has the queue in hand.
+        if !going {
+            offer_to_carry_on(waiting, queue, cx).await;
+        }
+        return;
+    };
+    if latest.ended.is_none() {
+        // Going, since one cut off has just been ended.
+        if going && !latest.files.is_empty() {
+            log::info!("re-encode: following run {} from before", latest.id);
+            cx.update(|cx| {
+                jobs.update(cx, |jobs, cx| {
+                    jobs.carrying_on = true;
+                    let files = latest.files.clone();
+                    jobs.start_reencode(queue, files, Some(&latest), pace, cx);
+                })
+            });
+        }
+        return;
+    }
+    let carry_on = cx.update(|cx| {
+        jobs.update(cx, |jobs, cx| match latest.seen {
+            true => false,
+            false => jobs.tell_of(&latest, cx),
+        })
+    });
+    // A receipt that stopped short offers Carry On itself.
+    if !carry_on {
+        offer_to_carry_on(waiting, queue, cx).await;
+    }
+}
+
+/// While Seer is open, follows a re-encode the system started (a disk it
+/// waited for came back, a worker that crashed was started again) when
+/// none is being followed, as one found going at launch.
+async fn watch(jobs: Entity<Jobs>, queue: Arc<Queue>, cx: &mut AsyncApp) {
+    loop {
+        cx.background_executor().timer(WATCH_EVERY).await;
+        let idle = cx.update(|cx| {
+            let jobs = jobs.read(cx);
+            jobs.can_reencode() && !jobs.quitting
+        });
+        if !idle {
+            continue;
+        }
+        let reader = queue.clone();
+        let found = cx
+            .background_spawn(async move {
+                // Put right once a worker that was running at launch ends.
+                worker::refresh_agent();
+                let run = reader.latest_run().ok().flatten()?;
+                let going = run.ended.is_none() && !run.files.is_empty();
+                if !going || !seer_core::worker::running(&worker::lock_file()) {
+                    return None;
+                }
+                let pace = reader
+                    .unfinished()
+                    .unwrap_or_default()
                     .first()
                     .and_then(|entry| reader.paces().remove(&entry.recipe.encoder))
                     .unwrap_or_default();
-                (going, latest, unfinished.len(), pace)
+                Some((run, pace))
             })
             .await;
-        let Some(latest) = latest.filter(|run| !going || run.ended.is_none()) else {
-            // A worker that is running has the queue in hand.
-            if !going {
-                offer_to_carry_on(waiting, queue, cx).await;
-            }
-            return;
+        let Some((run, pace)) = found else {
+            continue;
         };
-        if latest.ended.is_none() {
-            // Going, since one cut off has just been ended.
-            if going && !latest.files.is_empty() {
-                log::info!("re-encode: following run {} from before", latest.id);
-                cx.update(|cx| {
-                    jobs.update(cx, |jobs, cx| {
-                        jobs.carrying_on = true;
-                        let files = latest.files.clone();
-                        jobs.start_reencode(queue, files, Some(&latest), pace, cx);
-                    })
-                });
-            }
-            return;
-        }
-        let carry_on = cx.update(|cx| {
-            jobs.update(cx, |jobs, cx| match latest.seen {
-                true => false,
-                false => jobs.tell_of(&latest, cx),
+        let queue = queue.clone();
+        cx.update(|cx| {
+            jobs.update(cx, |jobs, cx| {
+                if jobs.can_reencode() && !jobs.quitting {
+                    log::info!("re-encode: following run {}, started by the system", run.id);
+                    jobs.carrying_on = true;
+                    let files = run.files.clone();
+                    jobs.start_reencode(queue, files, Some(&run), pace, cx);
+                }
             })
         });
-        // A receipt that stopped short offers Carry On itself.
-        if !carry_on {
-            offer_to_carry_on(waiting, queue, cx).await;
-        }
-    })
-    .detach();
+    }
 }
 
 impl Jobs {
