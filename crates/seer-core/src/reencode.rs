@@ -74,8 +74,10 @@ pub fn fit(width: u32, height: u32, resolution: Resolution) -> (u32, u32) {
 pub enum Skip {
     /// There is no picture in it.
     NoVideo,
-    /// Its picture is wrong without metadata an encode would lose.
+    /// It is Dolby Vision, which a re-encode would lose.
     DolbyVision,
+    /// Its picture needs Dolby Vision metadata the file has lost.
+    DolbyVisionLost,
     /// Too little is known of it to say what it would gain.
     Unknown,
     /// The rules would save less than [`WORTH_SAVING`] of it.
@@ -86,7 +88,8 @@ impl Skip {
     pub fn label(self) -> &'static str {
         match self {
             Skip::NoVideo => "No video",
-            Skip::DolbyVision => "Dolby Vision, not supported yet",
+            Skip::DolbyVision => "Dolby Vision, skipped",
+            Skip::DolbyVisionLost => "Dolby Vision data lost",
             Skip::Unknown => "Bit rate unknown",
             Skip::AlreadySmall => "Already small",
         }
@@ -228,8 +231,13 @@ pub fn plan(info: &MediaInfo, size: u64, options: &Options) -> Plan {
         estimate: None,
         skip: None,
     };
-    if video.dolby_vision {
-        plan.skip = Some(Skip::DolbyVision);
+    // Dolby Vision is never re-encoded; a record whose metadata is gone
+    // is no Dolby Vision, unless its picture needed it.
+    if let Some(dv) = video.dolby_vision.filter(|dv| dv.refusal().is_some()) {
+        plan.skip = Some(match dv.metadata {
+            true => Skip::DolbyVision,
+            false => Skip::DolbyVisionLost,
+        });
         return plan;
     }
     let Some(now) = video_bit_rate(info, video, size) else {
@@ -369,7 +377,8 @@ pub fn audio_labels(info: &MediaInfo) -> Vec<String> {
 }
 
 /// A file's picture in a few words, without its size: "HEVC 10-bit HDR",
-/// "H.264", "HEVC 10-bit Dolby Vision". `None` for a file with none.
+/// "H.264", "HEVC 10-bit Dolby Vision 8.1". A Dolby Vision record whose
+/// metadata is gone is not counted. `None` for a file with none.
 pub fn video_label(info: &MediaInfo) -> Option<String> {
     let video = info
         .streams_of(StreamKind::Video)
@@ -379,8 +388,8 @@ pub fn video_label(info: &MediaInfo) -> Option<String> {
         label = format!("{label} {depth}-bit");
     }
     let range = match video.dolby_vision {
-        true => Some("Dolby Vision"),
-        false => video.dynamic_range(),
+        Some(dv) if dv.metadata => Some(format!("Dolby Vision {}", dv.name())),
+        _ => video.dynamic_range().map(str::to_owned),
     };
     if let Some(range) = range {
         label = format!("{label} {range}");
@@ -402,6 +411,7 @@ pub fn channel_counts(info: &MediaInfo) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::DolbyVision;
 
     const GB: u64 = 1_000_000_000;
 
@@ -514,11 +524,36 @@ mod tests {
 
     #[test]
     fn dolby_vision_and_files_without_a_picture_are_left_out() {
-        let mut dolby = video(3840, 2160, 25_000_000);
-        dolby.dolby_vision = true;
-        let plan = super::plan(&film(vec![dolby]), 23 * GB, &Options::default());
-        assert_eq!(plan.skip, Some(Skip::DolbyVision));
+        let vision = |profile, compatibility, metadata| {
+            let mut dolby = video(3840, 2160, 25_000_000);
+            dolby.dolby_vision = Some(DolbyVision {
+                profile,
+                level: 6,
+                compatibility,
+                enhancement: false,
+                metadata,
+            });
+            film(vec![dolby])
+        };
+        let smallest = Options {
+            encoder: Encoder::Smallest,
+            ..Options::default()
+        };
+        // Dolby Vision is left as it is, whatever the encoder and profile.
+        for options in [Options::default(), smallest] {
+            for (profile, compatibility) in [(5, 0), (7, 6), (8, 1)] {
+                let plan = super::plan(&vision(profile, compatibility, true), 23 * GB, &options);
+                assert_eq!(plan.skip, Some(Skip::DolbyVision));
+            }
+        }
         assert!(!Skip::DolbyVision.can_override());
+        // Profile 5 whose metadata is gone can't be put right by anything.
+        let plan = super::plan(&vision(5, 0, false), 23 * GB, &smallest);
+        assert_eq!(plan.skip, Some(Skip::DolbyVisionLost));
+        assert!(!Skip::DolbyVisionLost.can_override());
+        // A record over an HDR10 picture, its metadata gone, loses nothing.
+        let plan = super::plan(&vision(8, 1, false), 23 * GB, &Options::default());
+        assert_eq!(plan.skip, None);
 
         let song = film(vec![audio(0, "flac", 2, 900_000)]);
         let plan = super::plan(&song, GB, &Options::default());
@@ -573,11 +608,21 @@ mod tests {
             video_label(&film(vec![hdr.clone()])).unwrap(),
             "HEVC 10-bit HDR"
         );
-        hdr.dolby_vision = true;
+        let mut dv = DolbyVision {
+            profile: 8,
+            level: 6,
+            compatibility: 1,
+            enhancement: false,
+            metadata: true,
+        };
+        hdr.dolby_vision = Some(dv);
         assert_eq!(
-            video_label(&film(vec![hdr])).unwrap(),
-            "HEVC 10-bit Dolby Vision"
+            video_label(&film(vec![hdr.clone()])).unwrap(),
+            "HEVC 10-bit Dolby Vision 8.1"
         );
+        dv.metadata = false;
+        hdr.dolby_vision = Some(dv);
+        assert_eq!(video_label(&film(vec![hdr])).unwrap(), "HEVC 10-bit HDR");
         assert_eq!(video_label(&flac), None);
         assert_eq!(audio_formats(&rich), ["dts-hd", "ac3"]);
         assert_eq!(channel_counts(&rich), [8, 6]);

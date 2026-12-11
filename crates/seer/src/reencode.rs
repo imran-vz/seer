@@ -11,10 +11,12 @@
 //! unticked, with the reason, and only ticked videos are re-encoded.
 //!
 //! Re-encode hands the ticked videos to the re-encode queue (`jobs`), and
-//! the table then shows the job: each file's progress and how it ended.
-//! Run in Background (or Escape) closes the sheet and leaves the job
-//! running; the window keeps the sheet as it was, and View › Show
-//! Re-encode (or Show Videos in the activity popover) brings it back. A
+//! the sheet then shows only the job: its files in the order they are
+//! done, each with its own progress and how it ended, under the job's bar.
+//! Once it has ended, Show All Videos goes back to the table. Run in
+//! Background (or Escape) closes the sheet and leaves the job running; the
+//! window keeps the sheet as it was, and View › Show Re-encode (or Show
+//! Videos in the activity popover) brings it back. A
 //! sheet opened while a re-encode runs shows that one when it has videos
 //! under the sheet's folder; otherwise the sheet is its own, and can be
 //! cancelled.
@@ -31,7 +33,7 @@ use gpui_kit::*;
 use seer_core::audio::Rule as AudioRule;
 use seer_core::format;
 use seer_core::fs::natural_cmp;
-use seer_core::job::{Progress, Stage};
+use seer_core::job::{ItemStatus, Progress, Stage};
 use seer_core::probe::MediaInfo;
 use seer_core::reencode::{self, Options, Plan, Resolution, Skip, Sound};
 use seer_core::titles::{self, Unread};
@@ -309,6 +311,9 @@ struct Run {
     /// Items whose end has been taken in.
     settled: HashSet<usize>,
     running: bool,
+    /// How far the job was, in thousandths, and whether it was paused,
+    /// when last drawn: the sheet is drawn again when either moves.
+    shown: (u32, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +321,71 @@ enum Row {
     File(usize),
     /// A folder or item the scan could not look into.
     Unread(usize),
+    /// An item of the job the sheet shows, by its place in the job.
+    Job(usize),
+}
+
+/// The columns of the job's own table: fewer than the picker's, and none
+/// sorts, since the files are listed in the order they are done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobColumn {
+    Name,
+    Resolution,
+    Size,
+    After,
+    Progress,
+}
+
+const JOB_COLUMNS: [JobColumn; 5] = [
+    JobColumn::Name,
+    JobColumn::Resolution,
+    JobColumn::Size,
+    JobColumn::After,
+    JobColumn::Progress,
+];
+
+impl JobColumn {
+    fn title(self) -> &'static str {
+        match self {
+            JobColumn::Name => "Name",
+            JobColumn::Resolution => "Resolution",
+            JobColumn::Size => "Size",
+            JobColumn::After => "After",
+            JobColumn::Progress => "Progress",
+        }
+    }
+
+    fn numeric(self) -> bool {
+        self == JobColumn::Size
+    }
+
+    fn gap(self) -> Pixels {
+        match self {
+            JobColumn::Name => px(0.),
+            JobColumn::After => size::COLUMN_GAP_WIDE,
+            _ => size::COLUMN_GAP,
+        }
+    }
+}
+
+/// The width of each of the job's columns in a table `room` wide: Name
+/// takes what the measured columns leave, never under its floor.
+fn job_widths(room: Pixels) -> [Pixels; 5] {
+    let gaps = JOB_COLUMNS
+        .iter()
+        .fold(px(0.), |sum, column| sum + column.gap());
+    let fixed = size::REENCODE_RESOLUTION
+        + size::REENCODE_MEASURE
+        + size::REENCODE_AFTER
+        + size::REENCODE_PROGRESS;
+    let name = (room - gaps - fixed).max(size::CLEANUP_NAME_MIN).floor();
+    JOB_COLUMNS.map(|column| match column {
+        JobColumn::Name => name,
+        JobColumn::Resolution => size::REENCODE_RESOLUTION,
+        JobColumn::Size => size::REENCODE_MEASURE,
+        JobColumn::After => size::REENCODE_AFTER,
+        JobColumn::Progress => size::REENCODE_PROGRESS,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -695,8 +765,12 @@ impl Reencode {
                     paths: job.files.clone(),
                     settled: HashSet::new(),
                     running: true,
+                    shown: (0, false),
                 });
                 self.asked = false;
+                // The sheet now lists only the job's files.
+                self.rebuild_rows();
+                self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
                 changed = true;
             }
             if self.asked && current.is_none() && jobs.can_reencode() {
@@ -709,6 +783,12 @@ impl Reencode {
                 let running = jobs.is_running(run.id);
                 changed |= run.running != running;
                 run.running = running;
+                let paused = jobs
+                    .reencoding()
+                    .is_some_and(|job| job.id == run.id && job.paused());
+                let shown = ((run.progress.fraction() * 1000.) as u32, paused);
+                changed |= run.shown != shown;
+                run.shown = shown;
                 let items = run.progress.items(0, run.items.len());
                 for (at, (f, item)) in run.items.iter().zip(items).enumerate() {
                     let Some(f) = *f else { continue };
@@ -936,6 +1016,10 @@ impl Reencode {
     }
 
     fn rebuild_rows(&mut self) {
+        if let Some(run) = &self.run {
+            self.rows = (0..run.items.len()).map(Row::Job).collect();
+            return;
+        }
         let mut rows: Vec<Row> = self.order.iter().map(|f| Row::File(*f)).collect();
         if self.show == Show::All && self.filter == Filter::default() {
             rows.extend((0..self.unread.len()).map(Row::Unread));
@@ -1033,6 +1117,18 @@ impl Reencode {
         }
     }
 
+    /// Goes back from a job that has ended to every video under the
+    /// folder, to choose more.
+    fn leave_job(&mut self, cx: &mut Context<Self>) {
+        if self.run.as_ref().is_some_and(|run| run.running) {
+            return;
+        }
+        self.run = None;
+        self.resort();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
     /// Closes the sheet. A re-encode that is running carries on in the
     /// background, followed in the status bar, and the sheet is kept as it
     /// is, its scan still going, to be shown again.
@@ -1091,6 +1187,15 @@ impl Reencode {
     /// filters leave of it.
     fn status(&self) -> String {
         let folder = folder_name(&self.root);
+        if let Some(run) = &self.run {
+            let items = run.progress.items(0, run.items.len());
+            let size: u64 = items.iter().map(|item| item.bytes_total).sum();
+            let verb = match run.running {
+                true => "Re-encoding",
+                false => "Re-encode of",
+            };
+            return format!("{verb} {} · {}", videos(items.len()), format::size(size));
+        }
         let deep = if self.deep {
             ", including subfolders"
         } else {
@@ -1641,13 +1746,262 @@ impl Reencode {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if let Some(run) = &self.run {
+            let widths = job_widths(job_room(window));
+            let items = run.progress.items(range.start, range.len());
+            let paused = self.paused(cx);
+            return range
+                .zip(items)
+                .map(|(r, item)| match self.rows[r] {
+                    Row::Job(at) => self.render_item(at, &item, paused, widths, cx),
+                    _ => div().into_any_element(),
+                })
+                .collect();
+        }
         let widths = column_widths(table_room(window));
         range
             .map(|r| match self.rows[r] {
                 Row::File(f) => self.render_file(f, widths, cx),
                 Row::Unread(u) => self.render_unread(u, cx),
+                Row::Job(_) => div().into_any_element(),
             })
             .collect()
+    }
+
+    /// Whether the job the sheet shows is held where it is.
+    fn paused(&self, cx: &App) -> bool {
+        let Some(run) = self.run.as_ref().filter(|run| run.running) else {
+            return false;
+        };
+        Jobs::global(cx)
+            .read(cx)
+            .reencoding()
+            .is_some_and(|job| job.id == run.id && job.paused())
+    }
+
+    /// The job's table titles. None sorts: the files are in the order they
+    /// are done.
+    fn render_job_header(&self, widths: [Pixels; 5], cx: &App) -> Div {
+        let t = Theme::of(cx);
+        let titles = JOB_COLUMNS.iter().zip(widths).map(|(column, width)| {
+            div()
+                .flex()
+                .flex_none()
+                .w(width)
+                .ml(column.gap())
+                .min_w_0()
+                .when(column.numeric(), |this| this.justify_end())
+                .child(div().truncate().child(column.title()))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(size::HEADER_ROW)
+            .px(size::SHEET_PADDING)
+            .bg(t.surface_raised)
+            .border_y(size::HAIRLINE)
+            .border_color(t.separator)
+            .text_size(text::SMALL)
+            .line_height(text::SMALL_LINE)
+            .text_color(t.secondary_label)
+            .children(titles)
+    }
+
+    /// One file of the job: what it is, what it would come to or came to,
+    /// and its own progress.
+    fn render_item(
+        &self,
+        at: usize,
+        item: &ItemStatus,
+        paused: bool,
+        widths: [Pixels; 5],
+        cx: &App,
+    ) -> AnyElement {
+        let t = Theme::of(cx);
+        let Some(run) = &self.run else {
+            return div().into_any_element();
+        };
+        let file = run.items[at].map(|f| &self.files[f]);
+        let path = &run.paths[at];
+        let title: SharedString = match file {
+            Some(file) => file.title.clone(),
+            None => seer_core::cleanup::film(path).title.into(),
+        };
+        let place: SharedString = match file {
+            Some(file) => file.place.clone(),
+            None => path.display().to_string().into(),
+        };
+        let cell = |column: JobColumn, content: AnyElement| {
+            let width = widths[JOB_COLUMNS.iter().position(|c| *c == column).unwrap_or(0)];
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .w(width)
+                .ml(column.gap())
+                .min_w_0()
+                .when(column.numeric(), |this| this.justify_end())
+                .child(content)
+        };
+        let original = match item.bytes_total {
+            0 => file.map_or(0, |file| file.size),
+            bytes => bytes,
+        };
+        let after = match (&item.stage, item.bytes_after) {
+            (Stage::Done, Some(bytes)) => {
+                let saved = original.saturating_sub(bytes);
+                div()
+                    .id(("job-after", at))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.green)
+                    .child(format!("Saved {}", format::size(saved)))
+                    .tip(format!("Now {}.", format::size(bytes)), None)
+                    .into_any_element()
+            }
+            _ => match file.and_then(|file| file.plan?.estimate) {
+                Some(estimate) => div()
+                    .id(("job-after", at))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.secondary_label)
+                    .child(format!("About {}", format::size(estimate.bytes)))
+                    .tip(
+                        format!(
+                            "About {}, saving about {}. An estimate.",
+                            format::size(estimate.bytes),
+                            format::size(estimate.saved)
+                        ),
+                        None,
+                    )
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+        };
+        let active = item.stage == Stage::Active && run.running;
+        div()
+            .id(("job-item", at))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(size::ROW)
+            .px(size::SHEET_PADDING)
+            .font_features(theme::tabular())
+            .child(cell(
+                JobColumn::Name,
+                div()
+                    .id(("job-name", at))
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!active && item.stage == Stage::Waiting, |this| {
+                        this.text_color(t.secondary_label)
+                    })
+                    .child(title)
+                    .tip(place, None)
+                    .into_any_element(),
+            ))
+            .child(cell(
+                JobColumn::Resolution,
+                div()
+                    .text_color(t.secondary_label)
+                    .children(file.map(|file| file.facts.resolution.clone()))
+                    .into_any_element(),
+            ))
+            .child(cell(
+                JobColumn::Size,
+                div().child(format::size(original)).into_any_element(),
+            ))
+            .child(cell(JobColumn::After, after))
+            .child(cell(
+                JobColumn::Progress,
+                self.render_item_progress(at, item, active, paused, cx)
+                    .into_any_element(),
+            ))
+            .into_any_element()
+    }
+
+    /// A file's bar while it is being encoded, and beside it where it
+    /// stands: waiting, how far, or how it ended.
+    fn render_item_progress(
+        &self,
+        at: usize,
+        item: &ItemStatus,
+        active: bool,
+        paused: bool,
+        cx: &App,
+    ) -> Div {
+        let t = Theme::of(cx);
+        let running = self.run.as_ref().is_some_and(|run| run.running);
+        let fraction = match item.bytes_total {
+            0 => 0.,
+            total => item.bytes_done.min(total) as f32 / total as f32,
+        };
+        let label = div()
+            .id(("job-state", at))
+            .flex_none()
+            .w(size::REENCODE_STATUS)
+            .min_w_0()
+            .truncate()
+            .text_size(text::SMALL);
+        let label = match &item.stage {
+            Stage::Active if running => {
+                let percent = format::percent(fraction);
+                label.text_color(t.secondary_label).child(match paused {
+                    true => format!("Paused at {percent}"),
+                    false => percent,
+                })
+            }
+            Stage::Waiting if running => label.text_color(t.secondary_label).child("Waiting"),
+            Stage::Waiting | Stage::Active => {
+                label.text_color(t.secondary_label).child("Not done").tip(
+                    "The re-encode stopped before this file, so it is as it was.",
+                    None,
+                )
+            }
+            Stage::Done => {
+                let done = match item.took {
+                    Some(took) => format!("Done in {}", format::took(took.as_secs())),
+                    None => "Done".to_owned(),
+                };
+                label.text_color(t.green).child(done)
+            }
+            Stage::Skipped => label
+                .text_color(t.secondary_label)
+                .child("Not smaller")
+                .tip(
+                    "The new file would not have been smaller, so this one was left as it was.",
+                    None,
+                ),
+            Stage::Failed(message) => {
+                let message: SharedString = message.clone().into();
+                let held =
+                    message.starts_with("Waiting for") || message.starts_with("Not enough room");
+                match held {
+                    true => label
+                        .text_color(t.orange)
+                        .child(message.clone())
+                        .tip(message, None),
+                    false => label
+                        .text_color(t.red)
+                        .child("Not changed")
+                        .tip(message, None),
+                }
+            }
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(size::GAP_GROUP)
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(active, |this| this.child(ui::progress_bar(fraction, cx))),
+            )
+            .child(label)
     }
 
     /// A folder or item the scan could not look into.
@@ -1709,6 +2063,49 @@ fn table_room(window: &Window) -> Pixels {
     sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2. - size::CHECKBOX - size::GAP
 }
 
+/// The room the job's columns share in the sheet: the sheet's width less
+/// its margins. Its rows have no tick.
+fn job_room(window: &Window) -> Pixels {
+    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+    sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2.
+}
+
+/// How a re-encode that has ended went, for the footer: "Re-encoded 12
+/// videos, saving 120.00 GB. 3 left to do. The originals are in the Trash;
+/// the space comes back when it is emptied."
+fn job_receipt(items: &[ItemStatus], trash: &str) -> String {
+    let (mut done, mut saved, mut left, mut failed) = (0, 0, 0, 0);
+    for item in items {
+        match &item.stage {
+            Stage::Done => {
+                done += 1;
+                saved += item
+                    .bytes_after
+                    .map_or(0, |after| item.bytes_total.saturating_sub(after));
+            }
+            Stage::Waiting | Stage::Active => left += 1,
+            Stage::Failed(_) => failed += 1,
+            Stage::Skipped => {}
+        }
+    }
+    let mut note = match done {
+        0 => "Nothing was re-encoded.".to_owned(),
+        n => format!("Re-encoded {}, saving {}.", videos(n), format::size(saved)),
+    };
+    if left > 0 {
+        note = format!("{note} {left} left to do.");
+    }
+    if failed > 0 {
+        note = format!("{note} {failed} not changed.");
+    }
+    if done > 0 {
+        note = format!(
+            "{note} The originals are in the {trash}; the space comes back when it is emptied."
+        );
+    }
+    note
+}
+
 /// A video's audio in full, and what a re-encode would do to it: "5.1
 /// DTS-HD MA · Stereo AC-3. The lossless track becomes E-AC-3."
 fn audio_tip(audio: &str, shrunk: u32) -> String {
@@ -1724,7 +2121,10 @@ fn skip_reason(skip: Skip) -> &'static str {
     match skip {
         Skip::NoVideo => "There is no picture in this file to re-encode.",
         Skip::DolbyVision => {
-            "Its picture depends on Dolby Vision metadata that a re-encode would lose, so it is left alone."
+            "Seer doesn’t re-encode Dolby Vision. The new file would lose the Dolby Vision metadata, with the scene-by-scene tuning it gives a Dolby Vision screen, so the file is left as it is."
+        }
+        Skip::DolbyVisionLost => {
+            "This file says it is Dolby Vision, but the metadata its colours depend on is missing, so a re-encode can’t put them right. It is left as it is."
         }
         Skip::Unknown => {
             "Its bit rate isn’t known, so there is no telling what a re-encode would save. Tick it to try."
@@ -1814,6 +2214,7 @@ impl Render for Reencode {
         }
 
         let widths = column_widths(table_room(window));
+        let in_job = self.run.is_some();
         let table = match self.rows.is_empty() {
             true => div()
                 .flex()
@@ -1846,8 +2247,13 @@ impl Render for Reencode {
                 .min_h_0()
                 .text_size(text::BODY)
                 .line_height(text::BODY_LINE)
-                .child(self.render_options(cx))
-                .child(self.render_header(widths, cx))
+                // A job shows only its own files: the rules and filters
+                // that chose them have no say in it.
+                .when(!in_job, |this| this.child(self.render_options(cx)))
+                .child(match in_job {
+                    true => self.render_job_header(job_widths(job_room(window)), cx),
+                    false => self.render_header(widths, cx),
+                })
                 .child(
                     div().relative().flex_1().min_h_0().child(table).child(
                         div()
@@ -1926,6 +2332,16 @@ impl Render for Reencode {
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 )
+        } else if let Some(run) = &self.run {
+            // Ended: how it went, and the way back to the folder's videos.
+            let items = run.progress.items(0, run.items.len());
+            sheet
+                .note(job_receipt(&items, platform::trash()))
+                .button(
+                    ui::Button::new("leave-job", "Show All Videos")
+                        .on_click(cx.listener(|this, _, _, cx| this.leave_job(cx))),
+                )
+                .button(close("close-reencode", "Done", cx).primary())
         } else if self.scanning || self.asked {
             sheet
                 .note(match self.asked {
@@ -1992,10 +2408,11 @@ impl Render for Reencode {
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
     use super::{
-        COLUMNS, Column, Facts, Filter, SortFacts, Totals, audio_tip, column_widths, compare,
-        known_format, plan_note, reaches,
+        COLUMNS, Column, Facts, Filter, JOB_COLUMNS, SortFacts, Totals, audio_tip, column_widths,
+        compare, job_receipt, job_widths, known_format, plan_note, reaches,
     };
     use gpui_kit::px;
+    use seer_core::job::{ItemStatus, Stage};
     use seer_core::reencode::Sound;
     use std::cmp::Ordering as Order;
     use std::path::{Path, PathBuf};
@@ -2121,6 +2538,47 @@ mod tests {
         // Too narrow for everything: the name keeps its floor.
         let narrow = column_widths(px(300.));
         assert!(narrow[0] >= super::size::CLEANUP_NAME_MIN);
+    }
+
+    #[test]
+    fn the_job_table_fits_its_room() {
+        let widths = job_widths(px(1100.));
+        let gaps = JOB_COLUMNS
+            .iter()
+            .fold(px(0.), |sum, column| sum + column.gap());
+        let total = widths.iter().fold(px(0.), |sum, width| sum + *width) + gaps;
+        assert!(total <= px(1100.), "{total:?}");
+        assert!(job_widths(px(300.))[0] >= super::size::CLEANUP_NAME_MIN);
+    }
+
+    #[test]
+    fn a_job_that_ended_says_what_it_saved_and_what_it_left() {
+        let item = |stage: Stage, after: Option<u64>| ItemStatus {
+            name: String::new(),
+            bytes_done: 0,
+            bytes_total: 10_000_000_000,
+            files: 1,
+            stage,
+            expected: None,
+            took: None,
+            bytes_after: after,
+        };
+        let items = [
+            item(Stage::Done, Some(3_000_000_000)),
+            item(Stage::Done, Some(4_000_000_000)),
+            item(Stage::Waiting, None),
+            item(Stage::Failed("broken".into()), None),
+            item(Stage::Skipped, None),
+        ];
+        assert_eq!(
+            job_receipt(&items, "Trash"),
+            "Re-encoded 2 videos, saving 13.00 GB. 1 left to do. 1 not changed. \
+             The originals are in the Trash; the space comes back when it is emptied."
+        );
+        assert_eq!(
+            job_receipt(&[item(Stage::Waiting, None)], "Trash"),
+            "Nothing was re-encoded. 1 left to do."
+        );
     }
 
     #[test]

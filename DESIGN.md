@@ -661,10 +661,20 @@ All in `ui.rs`; see its doc comments for signatures.
   **A row is ticked only when it is worth doing.** A file the rules would
   not change, or whose video is already at or under the bit rate it would
   be given, is listed unticked with its reason in secondary ("Already
-  1440p", "Already small"); it can still be ticked by hand. Dolby Vision
-  is not re-encoded: its picture is wrong without its metadata, so the
-  row reads "Dolby Vision, not supported yet" and has no tick. HDR10 and
-  HLG keep their transfer, primaries and mastering metadata. **Audio is
+  1440p", "Already small"); it can still be ticked by hand. **Dolby
+  Vision is never re-encoded**: the new file would lose its metadata
+  (the RPU), and keeping it would mean files that fewer devices play.
+  The probe reads its profile and whether the metadata is really there,
+  and the Video column names it ("HEVC 10-bit Dolby Vision 8.1"). Its
+  row reads "Dolby Vision, skipped" and has no tick, and the tooltip
+  says why. A file that keeps the Dolby Vision record but has lost the
+  metadata is no Dolby Vision: it is shown and encoded as the picture
+  it is, unless that picture is profile 5's, which is wrong without the
+  metadata and which nothing can put right ("Dolby Vision data lost", no
+  tick). The encoder refuses Dolby Vision too, so a file queued before
+  is left as it was ("Not changed"). HDR10 and HLG keep their transfer, primaries and mastering
+  metadata; mastering metadata that only the picture carries (as in most
+  streamed files) is written into the new file's container. **Audio is
   copied unless the rule says otherwise.** Shrink Lossless writes
   lossless mono, stereo and 5.1 tracks (TrueHD, DTS-HD MA, FLAC, PCM) as
   E-AC-3, at 640 kbps for 5.1, and leaves 7.1 as it is; 7.1 to 5.1 also
@@ -733,12 +743,17 @@ All in `ui.rs`; see its doc comments for signatures.
   for “Backup”") while the rest carry on; they are taken up again when
   it returns. Files nobody is keeping are cleared from the working
   folder at the start of each run. **While it runs** the Mac is kept
-  awake and the sheet shows the job: each row's state ("Waiting",
-  "Encoding… 42%"; once done, After says "Saved 11.2 GB" and Time how
-  long the encode took, pauses left out), and in the footer the job's
-  bar, the file it is on, how far it is and about how long is left, with
-  Pause, Stop Encode (the file in hand is left as it was) and Run in
-  Background. **Time left** starts from each file's estimate, kept in
+  awake and the sheet shows only the job: the rules and filters go, and
+  the table lists just the files in it, in the order they are done, with
+  Name, Resolution, Size, After (the estimate; once done, "Saved 11.2
+  GB") and Progress (the file in hand's own bar and percent; otherwise
+  "Waiting", or how it ended: "Done in 42 min", pauses left out, "Not
+  smaller", "Not changed"). None of its titles sorts. In the footer are
+  the job's bar, the file it is on, how far it is and about how long is
+  left, with Pause, Stop Encode (the file in hand is left as it was) and
+  Run in Background. Once it ends the footer says how it went ("Re-encoded
+  12 videos, saving 120 GB. 3 left to do.") beside Show All Videos, which
+  goes back to the table, and Done. **Time left** starts from each file's estimate, kept in
   the queue, and after every file is done the rest are scaled by how
   long the files this run has done really took against their estimates
   (until then, by earlier runs'). The status bar says it too:

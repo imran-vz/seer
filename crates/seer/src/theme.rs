@@ -146,6 +146,9 @@ pub mod size {
     pub const REENCODE_MEASURE: Pixels = px(76.);
     pub const REENCODE_AFTER: Pixels = px(116.);
     pub const REENCODE_STATUS: Pixels = px(132.);
+    /// A running re-encode's Progress column: the file's bar, then its
+    /// state in `REENCODE_STATUS`.
+    pub const REENCODE_PROGRESS: Pixels = px(320.);
     pub const FILTER_SEGMENT: Pixels = px(56.);
 
     /// The bitrate chart: plot height, series stroke, average line's dash.

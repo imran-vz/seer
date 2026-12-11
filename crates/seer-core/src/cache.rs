@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// Bump when a cached type changes shape; old rows are then ignored.
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 
 pub struct Cache {
     db: Mutex<Connection>,

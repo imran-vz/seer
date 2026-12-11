@@ -6,8 +6,10 @@
 //! The picture is decoded, resized and encoded in-process: HEVC on the
 //! Mac's hardware (VideoToolbox) or AV1 in software (SVT-AV1), always
 //! 10-bit. HDR10 and HLG keep their transfer, primaries and mastering
-//! metadata. Dolby Vision is refused, since its picture is wrong without
-//! metadata this does not carry.
+//! metadata. Dolby Vision is refused: neither encoder can carry its
+//! metadata, so the new file would lose it. A file that keeps only the
+//! Dolby Vision record, its metadata already gone, is encoded as the
+//! picture it is, when that picture stands on its own.
 //!
 //! An encode that grows to the size of its original is stopped
 //! ([`NotSmaller`]), so the output never needs more room than the original
@@ -196,9 +198,23 @@ fn run(
     {
         bail!("stream {} is not a video", recipe.stream);
     }
-    if probe::has_dolby_vision(&video) {
-        bail!("Dolby Vision can’t be re-encoded yet");
+    if let Some(mut dv) = probe::dolby_vision_record(&video) {
+        // Whether the metadata is there is in the packets, which a second
+        // look at the file reads, leaving this one at its start.
+        let mut look = ff::format::input(input)
+            .with_context(|| format!("could not read {}", input.display()))?;
+        dv.metadata = probe::carries_metadata(&mut look, recipe.stream);
+        if let Some(reason) = dv.refusal() {
+            bail!("{reason}");
+        }
     }
+    // HDR10 that says its mastering display only in the picture (as most
+    // streamed files do) has it said in the new file's container, where
+    // the hardware encoder would otherwise leave it out.
+    let hdr = match pq(&video) {
+        true => frame_hdr(input, recipe.stream, &video),
+        false => Vec::new(),
+    };
     let from = video.time_base();
     let mut decoder = ff::codec::context::Context::from_parameters(video.parameters())?;
     decoder.set_threading(ff::codec::threading::Config::kind(
@@ -227,7 +243,7 @@ fn run(
             .and_then(|described| audio::target(described, recipe.audio));
         let mut track = None;
         if stream.index() == recipe.stream {
-            encoded_stream(&mut target, &stream, &encoder)?;
+            encoded_stream(&mut target, &stream, &encoder, &hdr)?;
         } else if let Some(to) = shrunk {
             let mut opened = Track::open(&stream, to, global_header)?;
             opened.add_stream(&mut target, &stream)?;
@@ -404,11 +420,13 @@ fn open_encoder(
 
 /// Adds to `target` the stream the encoder writes, in place of `stream`:
 /// the encoder's parameters, `stream`'s tags and dispositions, and the
-/// HDR metadata the container keeps beside the picture.
+/// HDR metadata the container keeps beside the picture, or else what the
+/// picture said of it (`hdr`).
 fn encoded_stream(
     target: &mut ff::format::context::Output,
     stream: &ff::Stream,
     encoder: &ff::encoder::video::Encoder,
+    hdr: &[(ffi::AVPacketSideDataType, Vec<u8>)],
 ) -> Result<()> {
     // Sizes and rates the original was tagged with, which no longer hold.
     let stale: Vec<std::ffi::CString> = stream
@@ -439,27 +457,158 @@ fn encoded_stream(
         }
 
         let par = &*(*from).codecpar;
-        let side = match par.nb_coded_side_data {
-            n if n > 0 && !par.coded_side_data.is_null() => {
-                std::slice::from_raw_parts(par.coded_side_data, n as usize)
-            }
-            _ => &[],
-        };
-        for entry in side {
-            let kept = entry.type_ == ffi::AVPacketSideDataType::MASTERING_DISPLAY_METADATA
-                || entry.type_ == ffi::AVPacketSideDataType::CONTENT_LIGHT_LEVEL;
-            if !kept || entry.data.is_null() {
+        let out = &mut *(*to).codecpar;
+        copy_side_data(
+            par.coded_side_data,
+            par.nb_coded_side_data,
+            &mut out.coded_side_data,
+            &mut out.nb_coded_side_data,
+            |kind| {
+                kind == ffi::AVPacketSideDataType::MASTERING_DISPLAY_METADATA
+                    || kind == ffi::AVPacketSideDataType::CONTENT_LIGHT_LEVEL
+            },
+        )?;
+        for (kind, data) in hdr {
+            if side_data_of(out.coded_side_data, out.nb_coded_side_data, *kind) {
                 continue;
             }
             let copy = ffi::av_packet_side_data_new(
-                &mut (*(*to).codecpar).coded_side_data,
-                &mut (*(*to).codecpar).nb_coded_side_data,
-                entry.type_,
-                entry.size,
+                &mut out.coded_side_data,
+                &mut out.nb_coded_side_data,
+                *kind,
+                data.len(),
                 0,
             );
             if copy.is_null() {
                 bail!("could not keep the HDR metadata");
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (*copy).data, data.len());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `video` is HDR10-style: a picture on the PQ curve.
+fn pq(video: &ff::Stream) -> bool {
+    video.parameters().color_transfer_characteristic()
+        == ff::color::TransferCharacteristic::SMPTE2084
+}
+
+/// Whether the side data array `data`, `count` long, holds an entry of
+/// `kind`.
+///
+/// # Safety
+///
+/// `data` holds `count` valid entries, or is null.
+unsafe fn side_data_of(
+    data: *const ffi::AVPacketSideData,
+    count: i32,
+    kind: ffi::AVPacketSideDataType,
+) -> bool {
+    // SAFETY: as the caller promises.
+    !data.is_null()
+        && count > 0
+        && unsafe { std::slice::from_raw_parts(data, count as usize) }
+            .iter()
+            .any(|entry| entry.type_ == kind)
+}
+
+/// Packets read, of every stream, looking for the first frame of a
+/// picture's HDR metadata.
+const HDR_PACKETS: usize = 256;
+
+/// The mastering display and content light level the first frame of
+/// stream `index` of `input` carries, where `video`'s container doesn't
+/// already say them: each as the packet side data it becomes. Empty when
+/// there is nothing to add or the frame can't be read; the encode goes on
+/// without.
+fn frame_hdr(
+    input: &Path,
+    index: usize,
+    video: &ff::Stream,
+) -> Vec<(ffi::AVPacketSideDataType, Vec<u8>)> {
+    use ffi::AVFrameSideDataType as F;
+    use ffi::AVPacketSideDataType as P;
+    // SAFETY: the parameters are valid for the life of `video`.
+    let wanted: Vec<(F, P)> = [
+        (F::MASTERING_DISPLAY_METADATA, P::MASTERING_DISPLAY_METADATA),
+        (F::CONTENT_LIGHT_LEVEL, P::CONTENT_LIGHT_LEVEL),
+    ]
+    .into_iter()
+    .filter(|(_, kind)| unsafe {
+        let params = &*video.parameters().as_ptr();
+        !side_data_of(params.coded_side_data, params.nb_coded_side_data, *kind)
+    })
+    .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let first = || -> Result<Option<ff::frame::Video>> {
+        let mut look = ff::format::input(input)?;
+        let stream = look.stream(index).context("no such stream")?;
+        let mut decoder = ff::codec::context::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .video()?;
+        let mut frame = ff::frame::Video::empty();
+        for (stream, packet) in look.packets().take(HDR_PACKETS).flatten() {
+            if stream.index() != index || decoder.send_packet(&packet).is_err() {
+                continue;
+            }
+            if decoder.receive_frame(&mut frame).is_ok() {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    };
+    let Ok(Some(frame)) = first() else {
+        return Vec::new();
+    };
+    wanted
+        .into_iter()
+        .filter_map(|(from, to)| {
+            // SAFETY: the frame is valid, and side data it holds is as
+            // long as its size says. The two kinds are laid out the same
+            // way in a frame as in a packet.
+            unsafe {
+                let side = ffi::av_frame_get_side_data(frame.as_ptr(), from);
+                let side = side.as_ref()?;
+                (!side.data.is_null()).then(|| {
+                    (
+                        to,
+                        std::slice::from_raw_parts(side.data, side.size).to_vec(),
+                    )
+                })
+            }
+        })
+        .collect()
+}
+
+/// Copies the side data entries of the kinds `wanted` from one array to
+/// another, replacing any of the same kind there.
+///
+/// # Safety
+///
+/// `from` holds `count` valid entries (or is null), and `to` and
+/// `to_count` are an array that `av_packet_side_data_new` may grow.
+unsafe fn copy_side_data(
+    from: *const ffi::AVPacketSideData,
+    count: i32,
+    to: &mut *mut ffi::AVPacketSideData,
+    to_count: &mut i32,
+    wanted: impl Fn(ffi::AVPacketSideDataType) -> bool,
+) -> Result<()> {
+    if from.is_null() || count <= 0 {
+        return Ok(());
+    }
+    // SAFETY: as the caller promises.
+    unsafe {
+        for entry in std::slice::from_raw_parts(from, count as usize) {
+            if !wanted(entry.type_) || entry.data.is_null() {
+                continue;
+            }
+            let copy = ffi::av_packet_side_data_new(to, to_count, entry.type_, entry.size, 0);
+            if copy.is_null() {
+                bail!("could not keep the picture’s metadata");
             }
             std::ptr::copy_nonoverlapping(entry.data, (*copy).data, entry.size);
         }
