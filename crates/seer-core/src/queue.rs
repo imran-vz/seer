@@ -14,7 +14,10 @@
 //! is brought back without being encoded twice, and a swap cut short is
 //! finished from whichever file is there. A file is remembered by its
 //! disk's identity and its path within the disk ([`crate::volume`]); while
-//! its disk is away it waits, and nothing is lost.
+//! its disk is away it waits, and nothing is lost. A file renamed or moved
+//! while it waits, or while it is encoded, is followed ([`locate`]): it is
+//! found again by its size and the second it was last changed, which a
+//! rename keeps, in its own folder or a folder beside it.
 //!
 //! The queue is worked through by a process of its own (`crate::worker`),
 //! so a re-encode goes on when the app is quit. Each time through is a
@@ -348,6 +351,31 @@ impl Queue {
     }
 
     /// Writes down where entry `id`'s new file is, or that it has none.
+    /// Says that the original at `from`, waiting or under way, is now at
+    /// `to`: renamed or moved by the app. Nothing happens when no entry is
+    /// at `from`, or `to` is on another disk.
+    pub fn moved(&self, from: &Path, to: &Path) -> Result<()> {
+        let volume = Volume::of(to)?;
+        let (Ok(from), Ok(to)) = (volume.relative(from), volume.relative(to)) else {
+            return Ok(());
+        };
+        self.db().execute(
+            "UPDATE queue SET path = ?3 WHERE volume = ?1 AND path = ?2
+             AND stage NOT IN ('done', 'skipped', 'failed', 'swapping')",
+            params![volume.id, from.to_string_lossy(), to.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    /// Says that entry `id`'s original is now at `path` within its disk.
+    fn set_path(&self, id: i64, path: &Path) -> Result<()> {
+        self.db().execute(
+            "UPDATE queue SET path = ?2 WHERE id = ?1",
+            params![id, path.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
     fn set_work(&self, id: i64, work: Option<&Path>, staged: bool) -> Result<()> {
         self.db().execute(
             "UPDATE queue SET work = ?2, staged = ?3 WHERE id = ?1",
@@ -944,6 +972,7 @@ pub fn run(
         let result = advance(
             queue,
             entry,
+            index,
             workplace,
             progress,
             controls,
@@ -1005,10 +1034,13 @@ pub fn run(
     outcome
 }
 
-/// Takes one entry as far as it will go.
+/// Takes one entry, the item at `index` of `progress`, as far as it will
+/// go.
+#[allow(clippy::too_many_arguments)]
 fn advance(
     queue: &Queue,
     entry: &Entry,
+    index: usize,
     workplace: &Workplace,
     progress: &Progress,
     controls: &Controls,
@@ -1019,10 +1051,31 @@ fn advance(
     let Some(volume) = Volume::mounted(&entry.volume) else {
         return Ok(away());
     };
-    let path = volume.mount.join(&entry.path);
-    let partial = partial_path(&path);
     let id = entry.id;
     let cancel = progress.stop_flag();
+    // Where the original is now: where it was queued, or wherever it was
+    // renamed or moved to since. The entry and the run are told.
+    let follow = |entry: &Entry| -> Result<PathBuf> {
+        let queued = volume.mount.join(&entry.path);
+        let found = locate(&queued, entry.size, entry.modified, &volume.mount);
+        if found != queued {
+            queue.set_path(id, &volume.relative(&found)?)?;
+            progress.moved(index, &found);
+            log::info!(
+                "re-encode queue: “{}” was renamed or moved; following it to “{}”",
+                queued.display(),
+                found.display()
+            );
+        }
+        Ok(found)
+    };
+    // Mid-swap the original may already be in the Trash: it is where it
+    // was, and recovery finishes from what is there.
+    let mut path = match entry.stage {
+        Stage::Swapping => volume.mount.join(&entry.path),
+        _ => follow(entry)?,
+    };
+    let mut partial = partial_path(&path);
 
     let mut stage = recover(queue, entry, &path)?;
     if stage == Stage::Done {
@@ -1099,7 +1152,15 @@ fn advance(
     }
 
     if stage == Stage::Encoded {
+        // It may have been renamed or moved while it was encoded.
+        path = follow(&entry)?;
+        partial = partial_path(&path);
         let work = entry.work.clone().context("the new file was not kept")?;
+        if !entry.staged && work != partial {
+            // Written beside the original before it moved: taken along.
+            std::fs::rename(&work, &partial).context("could not move the new file")?;
+            queue.set_work(id, Some(&partial), false)?;
+        }
         if entry.staged {
             let new_size = std::fs::metadata(&work)?.len();
             let folder = path.parent().unwrap_or(Path::new("/"));
@@ -1151,6 +1212,60 @@ fn advance(
     }
     finish(queue, id, &path)?;
     Ok(End::Done { encoded })
+}
+
+/// Where the original queued at `queued`, `size` bytes long and last
+/// changed at second `modified`, is now: `queued` while anything is there
+/// (a file that has changed is left for the caller to refuse, not swapped
+/// for a copy that looks like it); otherwise the file of that size and age
+/// in its folder, in the folder
+/// that holds its folder, or in another folder there (renamed, its folder
+/// renamed, or moved beside). A file's size to the byte and the second it
+/// was last changed are kept by a rename and tell one video from another;
+/// a file ID would not do, since it isn't kept on every disk (exFAT).
+/// `queued` when it is nowhere near, for the caller to find it missing or
+/// changed. Never looks above `mount`.
+fn locate(queued: &Path, size: u64, modified_at: i64, mount: &Path) -> PathBuf {
+    let it = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.is_file() && meta.len() == size && modified(&meta) == modified_at
+        })
+    };
+    if std::fs::symlink_metadata(queued).is_ok() {
+        return queued.to_owned();
+    }
+    let folder = queued.parent();
+    let mut places: Vec<PathBuf> = folder.into_iter().map(Path::to_owned).collect();
+    // Not beside folders of the home folder or a disk's top: those are
+    // Desktop, Documents and Downloads, which the system asks before
+    // letting anything look into, or a whole disk's worth.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(above) = folder.and_then(Path::parent).filter(|above| {
+        above.starts_with(mount) && *above != mount && Some(*above) != home.as_deref()
+    }) {
+        places.push(above.to_owned());
+        if let Ok(listing) = std::fs::read_dir(above) {
+            let mut beside: Vec<PathBuf> = listing
+                .flatten()
+                .filter(|item| item.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|item| item.path())
+                .filter(|place| Some(place.as_path()) != folder)
+                .collect();
+            beside.sort();
+            places.extend(beside);
+        }
+    }
+    for place in places {
+        let Ok(listing) = std::fs::read_dir(&place) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = listing.flatten().map(|item| item.path()).collect();
+        files.sort();
+        if let Some(found) = files.into_iter().find(|file| it(file)) {
+            return found;
+        }
+    }
+    queued.to_owned()
 }
 
 fn finish(queue: &Queue, id: i64, path: &Path) -> Result<()> {
@@ -1326,7 +1441,11 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let original = root.join("Film (2019).mkv");
+        // A folder down, so that looking beside it for a file renamed
+        // stays within this test's own folder.
+        let films = root.join("Films");
+        std::fs::create_dir(&films).unwrap();
+        let original = films.join("Film (2019).mkv");
         std::fs::write(&original, vec![b'o'; 4000]).unwrap();
         let folder = root.join("work");
         std::fs::create_dir(&folder).unwrap();
@@ -1369,6 +1488,87 @@ mod tests {
         fn partial(&self) -> PathBuf {
             partial_path(&self.original)
         }
+    }
+
+    #[test]
+    fn a_renamed_or_moved_original_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let films = root.join("2014");
+        let folder = films.join("Anjaan (2014)");
+        std::fs::create_dir_all(&folder).unwrap();
+        let queued = folder.join("Anjaan (2014).mkv");
+        std::fs::write(&queued, vec![b'a'; 4000]).unwrap();
+        let meta = std::fs::metadata(&queued).unwrap();
+        let (size, at) = (meta.len(), modified(&meta));
+        let find = || locate(&queued, size, at, &root);
+        assert_eq!(find(), queued);
+        // Renamed in its folder.
+        let renamed = folder.join("Anjaan.mkv");
+        std::fs::rename(&queued, &renamed).unwrap();
+        assert_eq!(find(), renamed);
+        // Its folder renamed too.
+        let new_folder = films.join("Anjaan");
+        std::fs::rename(&folder, &new_folder).unwrap();
+        assert_eq!(find(), new_folder.join("Anjaan.mkv"));
+        // A file where it was is taken to be it, changed: never swapped
+        // for a look-alike elsewhere.
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&queued, vec![b'b'; 10]).unwrap();
+        assert_eq!(find(), queued);
+        std::fs::remove_file(&queued).unwrap();
+        // Gone altogether: where it was queued, for the caller to find
+        // changed or missing.
+        std::fs::remove_file(new_folder.join("Anjaan.mkv")).unwrap();
+        assert_eq!(find(), queued);
+    }
+
+    #[test]
+    fn a_file_renamed_while_it_was_encoded_is_swapped_in_under_its_new_name() {
+        let f = fixture();
+        let work = f.staged();
+        std::fs::write(&work, "new film").unwrap();
+        f.left_at(Stage::Encoded, Some(&work), true);
+        let renamed = f.original.with_file_name("Film.mkv");
+        std::fs::rename(&f.original, &renamed).unwrap();
+        let progress = Progress::default();
+        let outcome = run(&f.queue, &f.workplace, &progress, &Controls::default());
+        assert_eq!(outcome.done, 1, "{outcome:?}");
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"new film");
+        assert!(!f.original.exists());
+        assert_eq!(f.now().location().as_deref(), Some(renamed.as_path()));
+        let item = &progress.items(0, 1)[0];
+        assert_eq!(item.moved_to.as_deref(), Some(renamed.as_path()));
+        assert_eq!(item.name, "Film.mkv");
+    }
+
+    #[test]
+    fn a_file_renamed_after_it_was_encoded_beside_itself_takes_the_new_file_along() {
+        let f = fixture();
+        let work = f.partial();
+        std::fs::write(&work, "new film").unwrap();
+        f.left_at(Stage::Encoded, Some(&work), false);
+        let renamed = f.original.with_file_name("Film.mkv");
+        std::fs::rename(&f.original, &renamed).unwrap();
+        let outcome = f.run();
+        assert_eq!(outcome.done, 1, "{outcome:?}");
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"new film");
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn a_file_the_app_renamed_is_where_it_was_renamed_to() {
+        let f = fixture();
+        let renamed = f.original.with_file_name("Film.mkv");
+        std::fs::rename(&f.original, &renamed).unwrap();
+        f.queue.moved(&f.original, &renamed).unwrap();
+        assert_eq!(f.now().location().as_deref(), Some(renamed.as_path()));
+        // An entry that has ended is history, and keeps its path.
+        f.queue.set(f.entry.id, Stage::Done, None).unwrap();
+        let back = f.original.clone();
+        std::fs::rename(&renamed, &back).unwrap();
+        f.queue.moved(&renamed, &back).unwrap();
+        assert_eq!(f.now().location().as_deref(), Some(renamed.as_path()));
     }
 
     #[test]
@@ -1616,6 +1816,7 @@ mod tests {
             stage,
             expected: expected.map(Duration::from_secs),
             took: took.map(Duration::from_secs),
+            moved_to: None,
             bytes_after: None,
         }
     }

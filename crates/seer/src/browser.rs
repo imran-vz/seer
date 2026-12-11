@@ -1178,6 +1178,9 @@ impl Browser {
                 false => std::fs::rename(&from, &to).map_err(|e| e.to_string()),
             };
             let failed = format!("“{old}” was not renamed.");
+            // A re-encode waiting on it, or on what is in it, follows it.
+            let moved = (!on_device).then(|| (path.to_owned(), target.clone()));
+            let rename = move || rename().map(|()| moved);
             self.change_then_select(rename, target, false, failed, cx);
         }
         cx.notify();
@@ -1185,10 +1188,11 @@ impl Browser {
 
     /// Makes `change` off the main thread, then selects `select` once the
     /// folder is listed again, and starts renaming it when `rename` is set.
-    /// On failure the notice says `failed` and why.
+    /// A change that moved an item says from where to where, for the jobs
+    /// that have it in hand. On failure the notice says `failed` and why.
     fn change_then_select(
         &mut self,
-        change: impl FnOnce() -> Result<(), String> + Send + 'static,
+        change: impl FnOnce() -> Result<Option<(PathBuf, PathBuf)>, String> + Send + 'static,
         select: PathBuf,
         rename: bool,
         failed: String,
@@ -1198,7 +1202,10 @@ impl Browser {
             let result = cx.background_spawn(async move { change() }).await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => {
+                    Ok(moved) => {
+                        if let Some((from, to)) = moved {
+                            Jobs::global(cx).update(cx, |jobs, cx| jobs.renamed(&from, &to, cx));
+                        }
                         this.notice = None;
                         if rename {
                             this.rename_when_listed = Some(select.clone());
@@ -1230,9 +1237,12 @@ impl Browser {
         }
         let path = self.dir.join(name);
         let made = path.clone();
-        let create = move || match on_device {
-            true => mtp::create_dir(&made).map_err(|e| format!("{e:#}")),
-            false => std::fs::create_dir(&made).map_err(|e| explain(&e)),
+        let create = move || {
+            match on_device {
+                true => mtp::create_dir(&made).map_err(|e| format!("{e:#}")),
+                false => std::fs::create_dir(&made).map_err(|e| explain(&e)),
+            }
+            .map(|()| None)
         };
         let failed = "The folder was not created.".to_owned();
         self.change_then_select(create, path, true, failed, cx);

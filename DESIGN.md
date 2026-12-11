@@ -739,7 +739,14 @@ All in `ui.rs`; see its doc comments for signatures.
   starts again,
   one already encoded resumes at its copy back, and a swap cut short is
   finished from whichever file is there. A file changed since it was
-  queued is left alone. A disk that goes away holds its files ("Waiting
+  queued is left alone. A file renamed or moved since it was queued,
+  in Seer or in Finder, is followed: renamed in Seer, the queue and the
+  sheet take up its new name at once; otherwise the worker finds it when
+  it reaches it, and again before the swap, by its size and the second
+  it was last changed (which a rename keeps, and a file ID on exFAT
+  doesn't), in its folder, the folder above, or a folder beside. The new
+  file goes in under the new name. A file still where it was but changed
+  is never swapped for a look-alike elsewhere. A disk that goes away holds its files ("Waiting
   for “Backup”") while the rest carry on; they are taken up again when
   it returns. Files nobody is keeping are cleared from the working
   folder at the start of each run. **While it runs** the Mac is kept
@@ -750,8 +757,10 @@ All in `ui.rs`; see its doc comments for signatures.
   "Waiting", or how it ended: "Done in 42 min", pauses left out, "Not
   smaller", "Not changed"). None of its titles sorts. In the footer are
   the job's bar, the file it is on, how far it is and about how long is
-  left, with Pause, Stop Encode (the file in hand is left as it was) and
-  Run in Background. Once it ends the footer says how it went ("Re-encoded
+  left, with Pause, Stop After This File (it ends once the file in hand
+  is done; then it reads Carry On After This File, to take that back),
+  Stop Encode (the file in hand is left as it was) and Run in
+  Background. Once it ends the footer says how it went ("Re-encoded
   12 videos, saving 120 GB. 3 left to do.") beside Show All Videos, which
   goes back to the table, and Done. **Time left** starts from each file's estimate, kept in
   the queue, and after every file is done the rest are scaled by how
@@ -766,7 +775,7 @@ All in `ui.rs`; see its doc comments for signatures.
   the sheet but keeps it as it was (rules, filters, ticks, sort, scroll):
   View › Show Re-encode, Show Videos in the activity popover, or
   Re-encode again in the same folder while the job runs brings it back.
-  The activity popover has the same Pause, and Stop After This File, and
+  The activity popover has the same Pause and Stop After This File, and
   each finished file there reads "Saved 1.2 GB in 42 min". A re-encode that stopped short
   keeps what is left in its queue: its block in the popover offers Carry
   On. One re-encode runs at a time, and it takes turns with rewrites; a

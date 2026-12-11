@@ -145,6 +145,21 @@ impl Video {
         video
     }
 
+    /// It was renamed or moved to `path`, under the sheet's `root`: the
+    /// same file, named anew.
+    fn moved(&mut self, path: PathBuf, root: &std::path::Path) {
+        let film = seer_core::cleanup::film(&path);
+        self.place = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .into();
+        self.title = film.title.into();
+        self.year = film.year;
+        self.path = path;
+    }
+
     /// Takes in what a probe found: now, or again after a re-encode. The
     /// state is the caller's to set after a re-encode.
     fn read(&mut self, size: u64, probe: Probe, options: &Options) {
@@ -313,7 +328,7 @@ struct Run {
     running: bool,
     /// How far the job was, in thousandths, and whether it was paused,
     /// when last drawn: the sheet is drawn again when either moves.
-    shown: (u32, bool),
+    shown: (u32, bool, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -765,7 +780,7 @@ impl Reencode {
                     paths: job.files.clone(),
                     settled: HashSet::new(),
                     running: true,
-                    shown: (0, false),
+                    shown: (0, false, false),
                 });
                 self.asked = false;
                 // The sheet now lists only the job's files.
@@ -780,13 +795,37 @@ impl Reencode {
                 changed = true;
             }
             if let Some(run) = &mut self.run {
+                // Files the job followed to where they were renamed or
+                // moved: the same files, named anew.
+                let now: Vec<PathBuf> = jobs
+                    .running()
+                    .iter()
+                    .find(|job| job.id == run.id)
+                    .map(|job| job.files.clone())
+                    .unwrap_or_default();
+                for (at, path) in now.into_iter().enumerate() {
+                    if run.paths.get(at).is_none_or(|was| *was == path) {
+                        continue;
+                    }
+                    match run.items[at] {
+                        Some(f) => self.files[f].moved(path.clone(), &self.root),
+                        // Read under its new name before the job said so.
+                        None => {
+                            run.items[at] = self.files.iter().position(|file| file.path == path)
+                        }
+                    }
+                    run.paths[at] = path;
+                    changed = true;
+                }
                 let running = jobs.is_running(run.id);
                 changed |= run.running != running;
                 run.running = running;
-                let paused = jobs
-                    .reencoding()
-                    .is_some_and(|job| job.id == run.id && job.paused());
-                let shown = ((run.progress.fraction() * 1000.) as u32, paused);
+                let job = jobs.reencoding().filter(|job| job.id == run.id);
+                let shown = (
+                    (run.progress.fraction() * 1000.) as u32,
+                    job.is_some_and(|job| job.paused()),
+                    job.is_some_and(|job| job.finishing()),
+                );
                 changed |= run.shown != shown;
                 run.shown = shown;
                 let items = run.progress.items(0, run.items.len());
@@ -1114,6 +1153,15 @@ impl Reencode {
         if let Some(run) = self.run.as_ref().filter(|run| run.running) {
             let id = run.id;
             Jobs::global(cx).update(cx, |jobs, cx| jobs.set_paused(id, paused, cx));
+        }
+    }
+
+    /// Tells the re-encode to end once the file in hand is done, or to
+    /// carry on after all.
+    fn finish(&mut self, finishing: bool, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_ref().filter(|run| run.running) {
+            let id = run.id;
+            Jobs::global(cx).update(cx, |jobs, cx| jobs.set_finishing(id, finishing, cx));
         }
     }
 
@@ -2280,12 +2328,13 @@ impl Render for Reencode {
             let stopping = run.progress.cancelled();
             let total = detail.items;
             let at = detail.active.unwrap_or(detail.files_done as usize) + 1;
-            let (paused, left) = {
+            let (paused, finishing, left) = {
                 let jobs = Jobs::global(cx);
                 let jobs = jobs.read(cx);
                 let job = jobs.reencoding().filter(|job| job.id == run.id);
                 (
                     job.is_some_and(|job| job.paused()),
+                    job.is_some_and(|job| job.finishing()),
                     job.and_then(|job| job.time_left()),
                 )
             };
@@ -2294,13 +2343,17 @@ impl Render for Reencode {
                 .unwrap_or_default();
             let fraction = run.progress.fraction();
             let done = format::percent(fraction);
-            let note = match (stopping, paused) {
-                (true, _) => "Stopping… The file in hand is left as it was.".to_owned(),
-                (false, true) => format!(
+            let note = match (stopping, paused, finishing) {
+                (true, _, _) => "Stopping… The file in hand is left as it was.".to_owned(),
+                (false, true, _) => format!(
                     "Paused at file {} of {total} · {done}. The computer may sleep.",
                     at.min(total)
                 ),
-                (false, false) => format!(
+                (false, false, true) => format!(
+                    "Encoding file {} of {total} · {done}. It stops once this file is done.",
+                    at.min(total)
+                ),
+                (false, false, false) => format!(
                     "Encoding file {} of {total} · {done}{left}. It carries on if you close this.",
                     at.min(total)
                 ),
@@ -2321,6 +2374,18 @@ impl Render for Reencode {
                     ui::Button::new("pause-reencode", if paused { "Resume" } else { "Pause" })
                         .disabled(stopping)
                         .on_click(cx.listener(move |this, _, _, cx| this.pause(!paused, cx))),
+                )
+                .button(
+                    ui::Button::new(
+                        "finish-reencode",
+                        if finishing {
+                            "Carry On After This File"
+                        } else {
+                            "Stop After This File"
+                        },
+                    )
+                    .disabled(stopping)
+                    .on_click(cx.listener(move |this, _, _, cx| this.finish(!finishing, cx))),
                 )
                 .button(
                     ui::Button::new("stop-reencode", JobKind::Reencode.stop_label())
@@ -2562,6 +2627,7 @@ mod tests {
             expected: None,
             took: None,
             bytes_after: after,
+            moved_to: None,
         };
         let items = [
             item(Stage::Done, Some(3_000_000_000)),

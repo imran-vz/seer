@@ -521,6 +521,52 @@ impl Jobs {
         .detach();
     }
 
+    /// Keeps each running re-encode's files where they are: the worker
+    /// follows a file renamed or moved since it was queued, and says so.
+    fn follow_moves(&mut self) {
+        for job in self.running.iter_mut() {
+            follow_moves(job);
+        }
+    }
+
+    /// The item at `from` was renamed or moved to `to` here in Seer: a
+    /// running re-encode's files at or under it are where they are now at
+    /// once, in the job and in the queue, rather than when the worker
+    /// reaches them (it finds them either way).
+    pub fn renamed(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        let mut moved = Vec::new();
+        for job in self
+            .running
+            .iter_mut()
+            .filter(|job| job.kind == Kind::Reencode)
+        {
+            for file in job.files.iter_mut() {
+                if let Ok(rest) = file.strip_prefix(from) {
+                    let now = match rest.as_os_str().is_empty() {
+                        true => to.to_owned(),
+                        false => to.join(rest),
+                    };
+                    moved.push((file.clone(), now.clone()));
+                    *file = now;
+                }
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        if let Some(queue) = self.queue.clone() {
+            cx.background_spawn(async move {
+                for (from, to) in moved {
+                    if let Err(e) = queue.moved(&from, &to) {
+                        log::warn!("re-encode queue: {}: {e:#}", from.display());
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     /// Reads the paces again once the running re-encode has moved on from
     /// the file it had in hand: that file's time is in the queue by then.
     fn follow_pace(&mut self, cx: &mut Context<Self>) {
@@ -1123,6 +1169,7 @@ impl Jobs {
         if let Some(task) = job.task.take() {
             task.detach();
         }
+        follow_moves(&mut job);
         self.settle(job.kind, &job.files, &outcome, &job.progress, cx);
         let (ending, mut summary) = ending(job.kind, &outcome, job.count, &job.place);
         // What a re-encode is for, whether or not all of it got done.
@@ -1325,6 +1372,7 @@ impl Jobs {
                 cx.background_executor().timer(TICK).await;
                 let running = this.update(cx, |this, cx| {
                     this.follow_pace(cx);
+                    this.follow_moves();
                     cx.notify();
                     this.ticking = !this.running.is_empty();
                     this.ticking
@@ -1335,6 +1383,21 @@ impl Jobs {
             }
         })
         .detach();
+    }
+}
+
+/// Takes up in `job`'s files where its items say they are now.
+fn follow_moves(job: &mut Job) {
+    if job.kind != Kind::Reencode {
+        return;
+    }
+    let items = job.progress.items(0, job.files.len());
+    for (file, item) in job.files.iter_mut().zip(items) {
+        if let Some(now) = item.moved_to
+            && *file != now
+        {
+            *file = now;
+        }
     }
 }
 

@@ -12,7 +12,7 @@
 
 use crate::mtp::{lock, name_of};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -67,6 +67,10 @@ pub struct ItemStatus {
     /// Once done, its size afterwards, where the work changes it (a
     /// re-encode).
     pub bytes_after: Option<u64>,
+    /// Where it is now, when it was renamed or moved after it was listed
+    /// and the work followed it there (a re-encode).
+    #[serde(default)]
+    pub moved_to: Option<PathBuf>,
 }
 
 /// Where a job is right now, for showing to the user.
@@ -156,8 +160,22 @@ impl Progress {
                 expected: None,
                 took: None,
                 bytes_after: None,
+                moved_to: None,
             })
             .collect();
+    }
+
+    /// Says that the item at `index` is now at `path`: it was renamed or
+    /// moved, and the work followed it.
+    pub fn moved(&self, index: usize, path: &Path) {
+        let mut state = self.state();
+        if state.active == Some(index) {
+            state.file = name_of(path);
+        }
+        if let Some(item) = state.items.get_mut(index) {
+            item.name = name_of(path);
+            item.moved_to = Some(path.to_owned());
+        }
     }
 
     /// Says how big the item at `index` is, and how many files it holds.
