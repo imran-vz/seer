@@ -7,8 +7,9 @@
 //! the first time a re-encode starts (`agent`). The system then starts it
 //! at login, whenever a disk is mounted, and again if it crashed, and it
 //! carries on with a run that was cut short; the app starts it through
-//! the system too. Without the agent (`cargo run`, or the person turned
-//! Seer off in Login Items) the app starts it as a process of its own.
+//! the system too. Without the agent (`cargo run`, an ad-hoc signed bundle,
+//! or the person turned Seer off in Login Items) the app starts it as a
+//! process of its own.
 //!
 //! [`start`] begins one. Where the queue, the working folder and the
 //! worker lock are is said here, for both.
@@ -170,12 +171,36 @@ mod agent {
     static REGISTERING: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
 
     /// How long after a registration the system didn't start it is tried
-    /// again, and how many times a session. Registered again for a new
-    /// build, the agent is at first still held to the build before (an
-    /// ad-hoc signed one, at least) and the system won't start it; once it
-    /// has refused to, a while later, registering again takes.
+    /// again, and how many times a session.
     const RETRY_EVERY: Duration = Duration::from_secs(120);
     const TRIES: u32 = 3;
+
+    /// Whether Seer is signed by a team (an Apple Development or Developer
+    /// ID certificate). The system holds a launch agent to the signature of
+    /// the app that registered it: by team and identifier when there is a
+    /// team, and otherwise (an ad-hoc signature) by that one build's hash.
+    /// Once an ad-hoc build is replaced, the system kills the agent each
+    /// time it starts it ("Launch Constraint Violation") and, as the agent
+    /// is started again after a crash, every 10 seconds, each time with a
+    /// crash report, until Seer registers it again; and registering again
+    /// doesn't always take. So only a team-signed Seer uses the agent.
+    fn team_signed() -> bool {
+        use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement};
+        static SIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SIGNED.get_or_init(|| {
+            let requirement = "anchor apple generic and certificate leaf[subject.OU] exists";
+            let signed = requirement
+                .parse::<SecRequirement>()
+                .and_then(|requirement| {
+                    SecCode::for_self(Flags::NONE)?.check_validity(Flags::NONE, &requirement)
+                })
+                .is_ok();
+            if !signed {
+                log::info!("re-encode worker: Seer isn't team-signed; not using the launch agent");
+            }
+            signed
+        })
+    }
 
     /// Whether the agent has been seen to be as this build needs (or there
     /// is none to see to) since Seer started.
@@ -207,6 +232,23 @@ mod agent {
                 .stderr(Stdio::null())
                 .spawn()
         }
+    }
+
+    /// How long the app waits for the system to let go of the agent it has
+    /// just unregistered.
+    const UNLOAD_WAIT: Duration = Duration::from_secs(5);
+
+    /// Whether the system has the agent `label` as a job.
+    fn loaded(label: &str) -> bool {
+        // SAFETY: `getuid` has no preconditions.
+        let user = unsafe { libc::getuid() };
+        Command::new("/bin/launchctl")
+            .args(["print", &format!("gui/{user}/{label}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     /// The agent's property list in the running app's bundle, if it runs
@@ -277,8 +319,10 @@ mod agent {
     /// [`RETRY_EVERY`] at most and [`TRIES`] times a session, and not
     /// while a worker is running (that would stop it); [`refresh`] sees to
     /// it meanwhile. Registering is
-    /// confirmed by the system starting the agent, which it does at once.
-    /// Blocks meanwhile.
+    /// confirmed by the system starting the agent, which it does at once;
+    /// one it doesn't start is taken away again, so that the system doesn't
+    /// go on trying to. A Seer that isn't [`team_signed`] has none, and
+    /// takes away one an earlier build registered. Blocks meanwhile.
     pub fn ready(register: bool) -> Option<Agent> {
         let mut tries = REGISTERING.lock().unwrap_or_else(|e| e.into_inner());
         let Some(plist) = plist() else {
@@ -292,23 +336,47 @@ mod agent {
         let service =
             unsafe { SMAppService::agentServiceWithPlistName(&NSString::from_str(&name)) };
         let status = unsafe { service.status() };
+        if !team_signed() {
+            if status == SMAppServiceStatus::NotRegistered {
+                SETTLED.store(true, Ordering::Relaxed);
+                return None;
+            }
+            // Taken away once no worker is running: that would stop it.
+            let Ok(Some(_lock)) = seer_core::worker::Lock::take(&crate::worker::lock_file()) else {
+                return None;
+            };
+            SETTLED.store(true, Ordering::Relaxed);
+            log::info!(
+                "re-encode worker: taking away the launch agent an earlier build registered"
+            );
+            if let Err(e) = unsafe { service.unregisterAndReturnError() } {
+                log::warn!("re-encode worker: unregistering the launch agent: {e}");
+            }
+            return None;
+        }
         // Held while it is registered again: that stops the agent's
         // worker, so none may begin a run meanwhile.
         let mut _lock = None;
+        // Each registration the system doesn't start costs a crash report,
+        // so there are a few a session, well apart.
+        let spent = tries.0 >= TRIES;
+        let waited = tries.1.is_none_or(|at| at.elapsed() >= RETRY_EVERY);
         match status {
             SMAppServiceStatus::Enabled if confirmed(&build) => {
                 SETTLED.store(true, Ordering::Relaxed);
                 return Some(Agent { label });
             }
+            SMAppServiceStatus::RequiresApproval => {
+                SETTLED.store(true, Ordering::Relaxed);
+                log::info!("re-encode worker: Seer is off in Login Items; not using the agent");
+                return None;
+            }
+            _ if spent => {
+                SETTLED.store(true, Ordering::Relaxed);
+                return None;
+            }
+            _ if !waited => return None,
             SMAppServiceStatus::Enabled => {
-                if tries.0 >= TRIES {
-                    SETTLED.store(true, Ordering::Relaxed);
-                    return None;
-                }
-                let waited = tries.1.is_none_or(|at| at.elapsed() >= RETRY_EVERY);
-                if !waited {
-                    return None;
-                }
                 match seer_core::worker::Lock::take(&crate::worker::lock_file()) {
                     Ok(Some(lock)) => _lock = Some(lock),
                     // A worker is running: seen to once it has ended.
@@ -318,11 +386,12 @@ mod agent {
                 if let Err(e) = unsafe { service.unregisterAndReturnError() } {
                     log::warn!("re-encode worker: unregistering the launch agent: {e}");
                 }
-            }
-            SMAppServiceStatus::RequiresApproval => {
-                SETTLED.store(true, Ordering::Relaxed);
-                log::info!("re-encode worker: Seer is off in Login Items; not using the agent");
-                return None;
+                // Registered again while the system still has the old job,
+                // the agent stays held to the build before.
+                let began = Instant::now();
+                while loaded(&label) && began.elapsed() < UNLOAD_WAIT {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             _ if !register => {
                 SETTLED.store(true, Ordering::Relaxed);
@@ -352,6 +421,15 @@ mod agent {
         log::warn!(
             "re-encode worker: the system didn't start launch agent {label}; Seer starts the worker itself for now"
         );
+        // Left registered, it would be started again and again; unless the
+        // system started it after all and it is running, which unregistering
+        // would stop.
+        let idle = _lock.is_some()
+            || seer_core::worker::Lock::take(&crate::worker::lock_file())
+                .is_ok_and(|l| l.is_some());
+        if idle && let Err(e) = unsafe { service.unregisterAndReturnError() } {
+            log::warn!("re-encode worker: unregistering the launch agent: {e}");
+        }
         None
     }
 }

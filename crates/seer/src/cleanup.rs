@@ -7,7 +7,9 @@
 //! its streams, each of which can be renamed or left out. The options
 //! above the table are rules that mark streams in every film at once
 //! (stream names, subtitles in other languages, lower-quality copies); any
-//! single mark can then be changed by hand. Each film with something
+//! single mark can then be changed by hand. A film whose header carries a
+//! title also offers to rename the file after it, unticked: that is only
+//! ever done film by film. Each film with something
 //! marked has a tick of its own: only ticked films are cleaned up, so a few
 //! can be done and the rest left for later.
 //!
@@ -94,6 +96,9 @@ struct Video {
     summary: [SharedString; 3],
     /// What the options in force propose for it.
     plan: Plan,
+    /// The name the title in its header would give the file, when that is
+    /// not its name already. Offered, never marked by a rule.
+    file_name: Option<SharedString>,
     state: FileState,
     /// Rewritten by this sheet.
     cleaned: bool,
@@ -105,28 +110,39 @@ struct Video {
 
 impl Video {
     fn new(path: PathBuf, root: &Path, probe: Probe, options: &Options) -> Video {
-        let film = cleanup::film(&path);
-        let place = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
         let mut video = Video {
-            path,
-            place: place.into(),
-            title: film.title.into(),
-            year: film.year,
+            path: PathBuf::new(),
+            place: SharedString::default(),
+            title: SharedString::default(),
+            year: None,
             info: None,
             counts: Counts::default(),
             summary: Default::default(),
             plan: Plan::default(),
+            file_name: None,
             state: FileState::Unreadable,
             cleaned: false,
             expanded: false,
             chosen: true,
         };
+        video.moved(path, root);
         video.read(probe, options);
         video
+    }
+
+    /// Takes in where the file is: when found, and again once renamed. Its
+    /// name and year are read from the path.
+    fn moved(&mut self, path: PathBuf, root: &Path) {
+        let film = cleanup::film(&path);
+        self.place = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+            .into();
+        self.title = film.title.into();
+        self.year = film.year;
+        self.path = path;
     }
 
     /// Takes in what a probe found: now, or again after a rewrite.
@@ -137,6 +153,7 @@ impl Video {
                 self.summary = [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle]
                     .map(|kind| cleanup::describe(&info, kind).join(" · ").into());
                 self.plan = cleanup::plan(&info, options);
+                self.file_name = cleanup::name_from_title(&info, &self.path).map(Into::into);
                 self.info = Some(info);
                 self.state = FileState::Waiting;
             }
@@ -145,6 +162,7 @@ impl Video {
                 self.counts = Counts::default();
                 self.summary = Default::default();
                 self.plan = Plan::default();
+                self.file_name = None;
                 self.state = FileState::Unreadable;
                 self.expanded = false;
             }
@@ -162,13 +180,20 @@ struct Changes {
     edits: Edits,
     names: usize,
     streams: usize,
+    /// The file is given the name its title gives it.
+    renamed: bool,
     /// At least one stream stays. A file cannot lose them all.
     keeps: bool,
 }
 
 impl Changes {
     fn any(&self) -> bool {
-        self.names + self.streams > 0
+        self.names + self.streams > 0 || self.renamed
+    }
+
+    /// How many things it changes, for sorting.
+    fn count(&self) -> usize {
+        self.names + self.streams + usize::from(self.renamed)
     }
 }
 
@@ -178,6 +203,11 @@ struct Totals {
     files: usize,
     names: usize,
     streams: usize,
+    /// Files to be given the name their title gives them.
+    renamed: usize,
+    /// Files whose contents change, so they are copied and their originals
+    /// go to the Trash. A file that is only renamed is not.
+    rewritten: usize,
     /// Files marked to lose every stream; they are left out.
     emptied: usize,
     /// Files with something marked that are not ticked; left as they are.
@@ -189,6 +219,8 @@ struct Run {
     id: usize,
     progress: Arc<Progress>,
     items: Vec<usize>,
+    /// Where the files it renames go, by file.
+    renames: HashMap<usize, PathBuf>,
     /// Items whose end has been taken in.
     settled: HashSet<usize>,
     /// Still running, as of the last word from `Jobs`.
@@ -205,6 +237,8 @@ enum Row {
     /// The marks that take in a whole film: every stream, every subtitle,
     /// none. Above the streams of a film with enough of them to want it.
     Marks(usize),
+    /// The name the file's title would give it, on offer.
+    FileName(usize),
     /// The file's own title, when it is flagged.
     Title(usize),
     /// A stream, by its place in the file's list.
@@ -379,6 +413,8 @@ pub struct Cleanup {
     /// Streams the person has marked or unmarked by hand, as (file, stream
     /// index).
     removes: HashMap<(usize, usize), bool>,
+    /// Files ticked to be named after their title. None are to begin with.
+    file_names: HashSet<usize>,
     /// The film whose tick was last clicked, and the stream whose Remove
     /// mark was, as (file, stream index): where a Shift-click's run starts.
     tick_anchor: Option<usize>,
@@ -421,6 +457,7 @@ impl Cleanup {
             rows: Vec::new(),
             renames: HashMap::new(),
             removes: HashMap::new(),
+            file_names: HashSet::new(),
             tick_anchor: None,
             mark_anchor: None,
             sort: (Sort::Name, true),
@@ -473,6 +510,17 @@ impl Cleanup {
         marked && !going
     }
 
+    /// What file `f`'s row offers for `rename`, and whether it is marked.
+    fn offer(&self, f: usize, rename: &Rename) -> Offer {
+        Offer {
+            current: rename.current.clone(),
+            new: rename.new.clone(),
+            flagged: rename.flagged.map(|reason| reason.label()),
+            marked: self.renaming(f, rename),
+            mark: Mark::Name(rename.target),
+        }
+    }
+
     /// What Clean Up would do to file `f` as it is marked. Nothing for a
     /// file that could not be read.
     fn changes(&self, f: usize) -> Changes {
@@ -482,6 +530,7 @@ impl Cleanup {
                 edits: Edits::default(),
                 names: 0,
                 streams: 0,
+                renamed: false,
                 keeps: true,
             };
         };
@@ -497,10 +546,16 @@ impl Cleanup {
             .renames
             .iter()
             .filter(|rename| self.renaming(f, rename));
-        let edits = cleanup::edits(renames, remove);
+        let mut edits = cleanup::edits(renames, remove);
+        edits.file_name = file
+            .file_name
+            .as_ref()
+            .filter(|_| self.file_names.contains(&f))
+            .map(ToString::to_string);
         Changes {
             names: cleanup::names_written(&edits),
             streams,
+            renamed: edits.file_name.is_some(),
             keeps: streams < info.streams.len(),
             edits,
         }
@@ -619,6 +674,8 @@ impl Cleanup {
                     totals.files += 1;
                     totals.names += changes.names;
                     totals.streams += changes.streams;
+                    totals.renamed += usize::from(changes.renamed);
+                    totals.rewritten += usize::from(changes.edits.rewrites());
                 }
             }
         }
@@ -631,6 +688,7 @@ impl Cleanup {
     fn sync(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         let mut rewritten = Vec::new();
+        let mut moved = Vec::new();
         {
             let jobs = Jobs::global(cx);
             let jobs = jobs.read(cx);
@@ -660,6 +718,10 @@ impl Cleanup {
                         }
                         Stage::Done => {
                             file.cleaned = true;
+                            if let Some(to) = run.renames.get(f) {
+                                moved.push((file.path.clone(), to.clone()));
+                                file.moved(to.clone(), &self.root);
+                            }
                             rewritten.push(*f);
                             (FileState::Reading, true)
                         }
@@ -699,6 +761,15 @@ impl Cleanup {
                 }
             }
         }
+        if !moved.is_empty() {
+            // A re-encode waiting on a renamed file follows it.
+            Jobs::global(cx).update(cx, |jobs, cx| {
+                for (from, to) in &moved {
+                    jobs.renamed(from, to, cx);
+                }
+            });
+            self.resort();
+        }
         for f in rewritten {
             self.read_again(f, cx);
         }
@@ -717,6 +788,7 @@ impl Cleanup {
             this.update(cx, |this, cx| {
                 this.renames.retain(|(file, _), _| *file != f);
                 this.removes.retain(|(file, _), _| *file != f);
+                this.file_names.remove(&f);
                 let options = this.options;
                 this.files[f].read(probe, &options);
                 this.rebuild_rows();
@@ -814,10 +886,7 @@ impl Cleanup {
             .map(|&f| {
                 let file = &self.files[f];
                 let changes = match sort {
-                    Sort::Changes => {
-                        let changes = self.changes(f);
-                        changes.names + changes.streams
-                    }
+                    Sort::Changes => self.changes(f).count(),
                     _ => 0,
                 };
                 let facts = SortFacts {
@@ -846,11 +915,15 @@ impl Cleanup {
             let Some(info) = file.info.as_ref().filter(|_| file.expanded) else {
                 continue;
             };
-            if info.streams.len() >= MARKS_FROM {
-                rows.push(Row::Marks(f));
+            // What is about the file as a whole, then its streams.
+            if file.file_name.is_some() {
+                rows.push(Row::FileName(f));
             }
             if file.plan.rename(Target::Container).is_some() {
                 rows.push(Row::Title(f));
+            }
+            if info.streams.len() >= MARKS_FROM {
+                rows.push(Row::Marks(f));
             }
             rows.extend((0..info.streams.len()).map(|s| Row::Stream(f, s)));
         }
@@ -942,6 +1015,7 @@ impl Cleanup {
         let listed: HashSet<usize> = self.order.iter().copied().collect();
         let rest = (0..self.files.len()).filter(|f| !listed.contains(f));
         let mut index: HashMap<PathBuf, usize> = HashMap::new();
+        let mut renames: HashMap<usize, PathBuf> = HashMap::new();
         let (mut names, mut streams) = (0, 0);
         let mut files: Vec<(PathBuf, Edits)> = Vec::new();
         for f in self.order.iter().copied().chain(rest) {
@@ -952,8 +1026,12 @@ impl Cleanup {
             if !changes.any() || !changes.keeps {
                 continue;
             }
-            names += changes.names;
+            // A file given a new name has had a name fixed.
+            names += changes.names + usize::from(changes.renamed);
             streams += changes.streams;
+            if let Some(name) = &changes.edits.file_name {
+                renames.insert(f, self.files[f].path.with_file_name(name));
+            }
             index.insert(self.files[f].path.clone(), f);
             files.push((self.files[f].path.clone(), changes.edits));
         }
@@ -978,6 +1056,7 @@ impl Cleanup {
                 .iter()
                 .filter_map(|path| index.get(path).copied())
                 .collect(),
+            renames,
             settled: HashSet::new(),
             running: true,
         });
@@ -1307,7 +1386,7 @@ impl Cleanup {
                         ),
                     (true, true, _) => cell
                         .when(!file.chosen, |this| this.text_color(t.secondary_label))
-                        .child(changes_label(changes.names, changes.streams)),
+                        .child(changes_label(changes.names, changes.streams, changes.renamed)),
                     (false, _, true) => cell.text_color(t.green).child("Cleaned up"),
                     (false, _, false) => cell,
                 }
@@ -1467,17 +1546,18 @@ impl Cleanup {
             .into_any_element()
     }
 
-    /// A row under an unfolded film, for one of its streams or for its own
-    /// title: what it is, its name (struck through, with the new one, when
-    /// it is marked to be renamed), why a rule marked it, then its marks:
-    /// Rename, where a name can change, and Remove.
+    /// A row under an unfolded film, for one of its streams, for its own
+    /// title or for its file name: what it is, its name (struck through,
+    /// with the new one, when it is marked to be renamed), why a rule
+    /// marked it, then its marks: Rename, where a name can change, and
+    /// Remove, for a stream.
     #[allow(clippy::too_many_arguments)]
     fn render_detail(
         &self,
         f: usize,
         key: usize,
         what: (String, String),
-        rename: Option<&Rename>,
+        offer: Option<Offer>,
         title: Option<&str>,
         stream: Option<usize>,
         widths: [Pixels; 7],
@@ -1487,7 +1567,7 @@ impl Cleanup {
         let file = &self.files[f];
         let locked = self.applying() || !file.open();
         let removing = stream.is_some_and(|index| self.removing(f, index));
-        let renaming = rename.is_some_and(|rename| self.renaming(f, rename));
+        let renaming = offer.as_ref().is_some_and(|offer| offer.marked);
         let spoken = match what.1.is_empty() {
             true => what.0.clone(),
             false => format!("{}, {}", what.0, what.1),
@@ -1497,25 +1577,24 @@ impl Cleanup {
             (true, _) => stream
                 .and_then(|index| file.plan.removal(index))
                 .map(|why| why.label()),
-            (false, true) => rename
-                .and_then(|rename| rename.flagged)
-                .map(|reason| reason.label()),
+            (false, true) => offer.as_ref().and_then(|offer| offer.flagged),
             (false, false) => None,
         };
         let no_name = || SharedString::new_static("No name");
-        let old: SharedString = match rename {
-            Some(rename) => rename.current.clone().map_or_else(no_name, Into::into),
+        let old: SharedString = match &offer {
+            Some(offer) => offer.current.clone().map_or_else(no_name, Into::into),
             None => title
                 .map(str::trim)
                 .filter(|title| !title.is_empty())
                 .map_or_else(no_name, |title| title.to_owned().into()),
         };
-        let new: Option<SharedString> =
-            rename.map(|rename| rename.new.clone().map_or_else(no_name, Into::into));
+        let new: Option<SharedString> = offer
+            .as_ref()
+            .map(|offer| offer.new.clone().map_or_else(no_name, Into::into));
         // A name that will be replaced is struck through and its new name
         // reads as the result; one that stays reads as it is, with what is
         // on offer after it in secondary.
-        let named = rename.is_some_and(|rename| rename.current.is_some()) || title.is_some();
+        let named = offer.as_ref().is_some_and(|offer| offer.current.is_some()) || title.is_some();
         // The whole of it, for a name too long for its row.
         let full: Option<SharedString> = match (&new, named) {
             (Some(new), _) if !removing => Some(format!("{old} → {new}").into()),
@@ -1554,14 +1633,14 @@ impl Cleanup {
                     )
             });
         let weak = cx.entity().downgrade();
-        let rename_mark = rename.map(|rename| {
-            let target = rename.target;
+        let rename_mark = offer.map(|offer| {
+            let mark = offer.mark;
             let entity = weak.clone();
             let words = spoken_edit(
                 &spoken,
                 &old,
                 new.as_deref().unwrap_or("No name"),
-                rename.flagged.map(|reason| reason.label()),
+                offer.flagged,
             );
             ui::Checkbox::new(("rename", key), renaming)
                 .accessible_label(words)
@@ -1570,7 +1649,17 @@ impl Cleanup {
                 .on_toggle(move |on, _, cx| {
                     entity
                         .update(cx, |this, cx| {
-                            this.renames.insert((f, target), on);
+                            match (mark, on) {
+                                (Mark::Name(target), _) => {
+                                    this.renames.insert((f, target), on);
+                                }
+                                (Mark::File, true) => {
+                                    this.file_names.insert(f);
+                                }
+                                (Mark::File, false) => {
+                                    this.file_names.remove(&f);
+                                }
+                            }
                             this.marked(f, cx);
                         })
                         .ok();
@@ -1726,13 +1815,39 @@ impl Cleanup {
             .map(|r| match self.rows[r] {
                 Row::File(f) => self.render_file(f, widths, cx),
                 Row::Marks(f) => self.render_marks(f, cx),
-                Row::Title(f) => {
-                    let rename = self.files[f].plan.rename(Target::Container).cloned();
+                Row::FileName(f) => {
+                    let file = &self.files[f];
+                    let offer = file.file_name.as_ref().map(|name| Offer {
+                        current: file
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned()),
+                        new: Some(name.to_string()),
+                        flagged: None,
+                        marked: self.file_names.contains(&f),
+                        mark: Mark::File,
+                    });
                     self.render_detail(
                         f,
-                        detail_key(f, None),
+                        detail_key(f, Detail::FileName),
+                        ("File name".to_owned(), "From its title".to_owned()),
+                        offer,
+                        None,
+                        None,
+                        widths,
+                        cx,
+                    )
+                }
+                Row::Title(f) => {
+                    let offer = self.files[f]
+                        .plan
+                        .rename(Target::Container)
+                        .map(|rename| self.offer(f, rename));
+                    self.render_detail(
+                        f,
+                        detail_key(f, Detail::Title),
                         ("File title".to_owned(), String::new()),
-                        rename.as_ref(),
+                        offer,
                         None,
                         None,
                         widths,
@@ -1744,15 +1859,15 @@ impl Cleanup {
                         return div().h(size::ROW).into_any_element();
                     };
                     let stream = &info.streams[s];
-                    let rename = self.files[f]
+                    let offer = self.files[f]
                         .plan
                         .rename(Target::Stream(stream.index))
-                        .cloned();
+                        .map(|rename| self.offer(f, rename));
                     self.render_detail(
                         f,
-                        detail_key(f, Some(s)),
+                        detail_key(f, Detail::Stream(s)),
                         stream_label(&info, stream),
-                        rename.as_ref(),
+                        offer,
                         stream.title.as_deref(),
                         Some(stream.index),
                         widths,
@@ -1829,39 +1944,84 @@ fn row_lead() -> Pixels {
     size::CHECKBOX + size::GAP + size::CONTROL_SMALL + size::GAP
 }
 
-/// A number that tells the rows under file `f` apart, for their ids:
-/// stream `s`, or the file's own title.
-fn detail_key(f: usize, s: Option<usize>) -> usize {
-    (f << 12) | s.map_or(0, |s| s + 1)
+/// A name on offer in a row under an unfolded film: a stream's, the
+/// file's title, or the file's own name.
+struct Offer {
+    /// The name now, when there is one.
+    current: Option<String>,
+    /// The name it would get. `None` removes it.
+    new: Option<String>,
+    /// Why a rule marked it.
+    flagged: Option<&'static str>,
+    /// Marked to be written, by hand or by a rule.
+    marked: bool,
+    mark: Mark,
+}
+
+/// What a row's Rename mark sets.
+#[derive(Clone, Copy)]
+enum Mark {
+    /// A name inside the file.
+    Name(Target),
+    /// The file's own name.
+    File,
+}
+
+/// Which row under a film.
+enum Detail {
+    FileName,
+    Title,
+    /// A stream, by its place in the file's list.
+    Stream(usize),
+}
+
+/// A number that tells the rows under file `f` apart, for their ids.
+fn detail_key(f: usize, detail: Detail) -> usize {
+    (f << 12)
+        | match detail {
+            Detail::FileName => 0,
+            Detail::Title => 1,
+            Detail::Stream(s) => s + 2,
+        }
 }
 
 /// What the Changes column says of a file with marks: "Rename 2", "Remove
-/// 3", "Rename 2 · Remove 3".
-fn changes_label(names: usize, streams: usize) -> String {
-    let parts: Vec<String> = [(names, "Rename"), (streams, "Remove")]
+/// 3", "File name · Rename 2 · Remove 3".
+fn changes_label(names: usize, streams: usize, renamed: bool) -> String {
+    let file = renamed.then(|| "File name".to_owned());
+    let parts: Vec<String> = file
         .into_iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, verb)| format!("{verb} {n}"))
+        .chain(
+            [(names, "Rename"), (streams, "Remove")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, verb)| format!("{verb} {n}")),
+        )
         .collect();
     parts.join(" · ")
 }
 
-/// What Clean Up will do, for the footer: "12 names to fix and 240 streams
-/// to remove in 96 videos."
+/// What Clean Up will do, for the footer: "12 names to fix, 240 streams to
+/// remove and 3 files to rename in 96 videos."
 fn plan_note(totals: Totals) -> String {
     let parts: Vec<String> = [
         (totals.names, "name", "fix"),
         (totals.streams, "stream", "remove"),
+        (totals.renamed, "file", "rename"),
     ]
     .into_iter()
     .filter(|(n, _, _)| *n > 0)
     .map(|(n, noun, verb)| format!("{} to {verb}", format::count(n, noun)))
     .collect();
+    let listed = match parts.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.join(""),
+    };
     let rest = match totals.unticked {
         0 => String::new(),
         n => format!(" {n} more not ticked."),
     };
-    format!("{} in {}.{rest}", parts.join(" and "), videos(totals.files))
+    format!("{listed} in {}.{rest}", videos(totals.files))
 }
 
 /// A stream in words a person can match to the file: its kind, numbered
@@ -2092,15 +2252,14 @@ impl Render for Cleanup {
                 .button(close("close-cleanup", "Done", cx).primary())
         } else {
             let trash = platform::trash();
-            let originals = match totals.files {
-                1 => format!("The original goes to the {trash}."),
-                _ => format!("Originals go to the {trash}."),
+            // A file that is only renamed is not rewritten.
+            let rewrite = match totals.rewritten {
+                0 => String::new(),
+                1 => format!(" Rewritten without re-encoding. The original goes to the {trash}."),
+                _ => format!(" Rewritten without re-encoding. Originals go to the {trash}."),
             };
             sheet
-                .note(format!(
-                    "{} Rewritten without re-encoding. {originals}",
-                    plan_note(totals)
-                ))
+                .note(format!("{}{rewrite}", plan_note(totals)))
                 .button(close(
                     "close-cleanup",
                     if self.files.iter().any(|file| file.cleaned) {
@@ -2257,15 +2416,16 @@ mod tests {
 
     #[test]
     fn changes_are_counted_in_words() {
-        assert_eq!(changes_label(2, 0), "Rename 2");
-        assert_eq!(changes_label(0, 3), "Remove 3");
-        assert_eq!(changes_label(2, 3), "Rename 2 · Remove 3");
+        assert_eq!(changes_label(2, 0, false), "Rename 2");
+        assert_eq!(changes_label(0, 3, false), "Remove 3");
+        assert_eq!(changes_label(2, 3, false), "Rename 2 · Remove 3");
+        assert_eq!(changes_label(0, 0, true), "File name");
+        assert_eq!(changes_label(1, 3, true), "File name · Rename 1 · Remove 3");
         let totals = |files, names, streams| Totals {
             files,
             names,
             streams,
-            emptied: 0,
-            unticked: 0,
+            ..Totals::default()
         };
         assert_eq!(
             plan_note(totals(96, 12, 240)),
@@ -2281,6 +2441,19 @@ mod tests {
             plan_note(some),
             "420 streams to remove in 15 videos. 285 more not ticked."
         );
+        let renamed = Totals {
+            renamed: 3,
+            ..totals(6, 9, 12)
+        };
+        assert_eq!(
+            plan_note(renamed),
+            "9 names to fix, 12 streams to remove and 3 files to rename in 6 videos."
+        );
+        let only = Totals {
+            renamed: 1,
+            ..totals(1, 0, 0)
+        };
+        assert_eq!(plan_note(only), "1 file to rename in 1 video.");
     }
 
     fn facts(

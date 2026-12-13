@@ -20,11 +20,19 @@ pub struct Edits {
     pub titles: HashMap<usize, Option<String>>,
     /// A new title for the file as a whole. `Some(None)` removes it.
     pub container_title: Option<Option<String>>,
+    /// A new name for the file, in the folder it is in: "Anjaan (2014).mkv".
+    pub file_name: Option<String>,
 }
 
 impl Edits {
     pub fn is_empty(&self) -> bool {
-        self.remove.is_empty() && self.titles.is_empty() && self.container_title.is_none()
+        !self.rewrites() && self.file_name.is_none()
+    }
+
+    /// Whether the file's contents change, so it has to be copied. A new
+    /// name alone is only a rename.
+    pub fn rewrites(&self) -> bool {
+        !self.remove.is_empty() || !self.titles.is_empty() || self.container_title.is_some()
     }
 }
 
@@ -291,23 +299,69 @@ fn settle(
     (pts.map(|pts| pts.max(dts)), Some(dts))
 }
 
-/// Applies `edits` to a file in place.
+/// Applies `edits` to a file in place, and gives it its new name if it has
+/// one.
 ///
 /// The new file is written beside the original and only swapped in once it
 /// is complete. The original goes to the Trash, so the change can be undone.
+/// A file that is only renamed is renamed, not copied. A name that another
+/// file already has is refused before anything is touched.
 pub fn rewrite(
     path: &Path,
     edits: &Edits,
     cancel: &AtomicBool,
-    progress: impl FnMut(f32),
+    mut progress: impl FnMut(f32),
 ) -> Result<()> {
+    let target = match &edits.file_name {
+        Some(name) => renamed(path, name)?,
+        None => path.to_owned(),
+    };
+    if !edits.rewrites() {
+        if target != path {
+            std::fs::rename(path, &target).context("could not rename the file")?;
+        }
+        progress(1.);
+        return Ok(());
+    }
     let temporary = partial_path(path);
     copy_with(path, &temporary, edits, cancel, progress)?;
     if let Err(e) = crate::fs::trash(&[path.to_owned()]) {
         std::fs::remove_file(&temporary).ok();
         return Err(e).context("could not move the original to the Trash");
     }
-    std::fs::rename(&temporary, path).context("could not put the new file in place")
+    std::fs::rename(&temporary, &target).context("could not put the new file in place")
+}
+
+/// Where `path` goes when it is named `name`, in the same folder. Refused
+/// when the name can't be a file's, or another file already has it. A
+/// change of capitals only is allowed: on a disk that ignores case, as the
+/// Mac's does, the file already there is this one.
+pub fn renamed(path: &Path, name: &str) -> Result<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        bail!("“{name}” can’t be a file’s name");
+    }
+    let target = path.with_file_name(name);
+    let same_file = || -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match (std::fs::metadata(path), std::fs::metadata(&target)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let old = path
+                .file_name()
+                .map(|old| old.to_string_lossy().to_lowercase());
+            old.as_deref() == Some(name.to_lowercase().as_str())
+        }
+    };
+    if target != path && target.symlink_metadata().is_ok() && !same_file() {
+        bail!("there is already a file named “{name}”");
+    }
+    Ok(target)
 }
 
 /// Applies each file's edits in place, in turn, as one job: an item per
@@ -384,7 +438,50 @@ pub fn partial_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::settle;
+    use super::{Edits, rewrite, settle};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_new_name_alone_renames_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("anjaan.2014.1080p.mkv");
+        std::fs::write(&from, b"not even a video").unwrap();
+        let edits = Edits {
+            file_name: Some("Anjaan (2014).mkv".to_owned()),
+            ..Edits::default()
+        };
+        assert!(!edits.is_empty() && !edits.rewrites());
+        let mut ended = 0.;
+        rewrite(&from, &edits, &AtomicBool::new(false), |f| ended = f).unwrap();
+        assert!(!from.exists());
+        let to = dir.path().join("Anjaan (2014).mkv");
+        assert_eq!(std::fs::read(&to).unwrap(), b"not even a video");
+        assert_eq!(ended, 1.);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_refused_and_nothing_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a.mkv");
+        let other = dir.path().join("b.mkv");
+        std::fs::write(&from, b"a").unwrap();
+        std::fs::write(&other, b"b").unwrap();
+        let edits = Edits {
+            file_name: Some("b.mkv".to_owned()),
+            ..Edits::default()
+        };
+        let error = rewrite(&from, &edits, &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert!(error.to_string().contains("already a file named"));
+        assert_eq!(std::fs::read(&from).unwrap(), b"a");
+        assert_eq!(std::fs::read(&other).unwrap(), b"b");
+        // A name with a slash would be another folder.
+        let edits = Edits {
+            file_name: Some("x/y.mkv".to_owned()),
+            ..Edits::default()
+        };
+        assert!(rewrite(&from, &edits, &AtomicBool::new(false), |_| {}).is_err());
+        assert!(from.exists());
+    }
 
     /// Runs packets through `settle` as `copy` does, keeping the last
     /// decode time per stream.

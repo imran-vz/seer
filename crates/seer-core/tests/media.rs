@@ -207,6 +207,7 @@ fn retitles_streams_without_touching_their_data() {
         // Name the video, and strip the name from the commentary track.
         titles: [(0, Some("360p MPEG-4".to_owned())), (2, None)].into(),
         container_title: Some(None),
+        file_name: None,
     };
     copy_with(&path, &out, &edits, &cancel, |_| {}).unwrap();
 

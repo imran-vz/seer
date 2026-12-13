@@ -591,11 +591,18 @@ All in `ui.rs`; see its doc comments for signatures.
   one row per film: Name and Year (read from the file's name, else a
   "Title (Year)" folder, else a year folder), Streams, then Video, Audio
   and Subtitles, each a count and what the tracks are ("2 · 5.1 AC-3
-  English · Mono AAC Tamil"), and Changes ("Rename 4 · Remove 3"). Every
+  English · Mono AAC Tamil"), and Changes ("Rename 4 · Remove 3", "File
+  name · Remove 2"). Every
   column title sorts (`ui::column_title`, as in the list); Name ascending
   is the default, a count column sorts largest first, and ties fall back
   to the name. **A row unfolds** (its chevron; the header's chevron
-  unfolds all) into one line per stream, and one for the file's title:
+  unfolds all) into one line per stream, one for the file's title when
+  it is flagged, and first one for the file's name when the title in its
+  header would give it another ("File name · From its title",
+  "anjaan.2014.mkv → Anjaan (2014).mkv"; release tags are cut from the
+  title as from a file name, and a title with a web address is never
+  offered). The file name is only ever ticked by hand, film by film; no
+  rule marks it. Each line shows its
   identity ("Audio 2 · Mono AAC Tamil"), the name with the old one struck
   through, an arrow and the new one, the reason in small secondary text,
   then Rename and Remove checkboxes in fixed columns. A flagged name is
@@ -628,7 +635,10 @@ All in `ui.rs`; see its doc comments for signatures.
   re-evaluated on every listing, enables the toolbar button, the command,
   the folder context menu and the Main Menu item; it is disabled in a
   folder with no videos. **Clean Up starts one job** (see Jobs), one
-  rewrite per file carrying its renames and removals together: the
+  rewrite per file carrying its renames, removals and new file name
+  together (a file only renamed is renamed, not copied, so the footer
+  says nothing of the Trash for it, and a name another file has is
+  refused with that reason): the
   Changes column then shows each file's progress ("Waiting", "Rewriting…
   34%", "Cleaned up", "Not changed" with its reason) and the footer
   offers "Stop Rewrite" beside the default "Run in Background", which
@@ -726,11 +736,19 @@ All in `ui.rs`; see its doc comments for signatures.
   nothing to carry on it ends at once and writes nothing. Seer, open,
   follows a run the system started, and rewrites of its own wait while
   a run goes on (they take turns through a lock both share). launchd
-  won't start an agent registered by another build, so Seer registers it
-  again when the system hasn't yet started this build as the agent,
-  never while a worker runs, and again two minutes later if launchd still
-  refuses (it does, at first, after an ad-hoc rebuild); meanwhile Seer
-  starts the worker itself.
+  holds the agent to the signature that registered it: to the team when
+  Seer is team-signed (`scripts/bundle.sh` signs with a Developer ID or
+  Apple Development identity when the keychain has one), so it outlives
+  a rebuild, but to the one build's hash when Seer is signed ad hoc, so
+  launchd kills the next build's worker each time it starts it, every
+  ten seconds, each with a crash report. An ad-hoc Seer therefore has no
+  agent, and takes away one an earlier build registered. A team-signed
+  Seer registers it again when the system hasn't yet started this build
+  as the agent, once launchd has let go of the old job and never while a
+  worker runs; a registration launchd doesn't start is taken away at
+  once and tried again two minutes later, three times a session at most
+  (launchd's record of a newly signed app catches up after a while);
+  meanwhile Seer starts the worker itself.
   **It survives being interrupted.** The queue and each file's stage
   (Waiting, Encoding, Encoded, Copying back, Swapping, Done) are written
   to SQLite, keyed by the disk's identity and the file's path. When the

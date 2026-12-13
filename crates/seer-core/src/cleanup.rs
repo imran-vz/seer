@@ -5,6 +5,10 @@
 //! each with its reason. It only proposes; the person reviews the marks,
 //! changes any of them, and [`edits`] turns what is left into the rewrite.
 //!
+//! [`name_from_title`] is the one change to the file itself on offer: the
+//! name the title in its header would give it. Never marked by a rule; the
+//! person ticks it, file by file.
+//!
 //! [`Counts`], [`describe`] and [`film`] are the summary: how many streams
 //! of each kind a file has, what they are, and the title and year its path
 //! gives it.
@@ -202,6 +206,34 @@ pub fn edits<'a>(renames: impl IntoIterator<Item = &'a Rename>, remove: Vec<usiz
         }
     }
     edits
+}
+
+/// The name the title in a file's header gives it, its extension kept:
+/// "Anjaan (2014).mkv" for a file titled "Anjaan.2014.1080p.BluRay" or
+/// "Anjaan (2014)". Release tags are cut from the title as they are from a
+/// file name, and what a file name can't hold is replaced. `None` when the
+/// file has no title, its title carries a web address (a site's stamp, not
+/// the film's name), or the file is already named so.
+pub fn name_from_title(info: &MediaInfo, path: &Path) -> Option<String> {
+    let title = info
+        .tags
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("title"))
+        .map(|(_, title)| title.trim())
+        .filter(|title| !title.is_empty() && !titles::has_web_address(title))?;
+    let stem = match naming::parse(title) {
+        Some(identity) => identity.file_name(None),
+        None => naming::sanitize(title),
+    };
+    if stem.is_empty() {
+        return None;
+    }
+    let name = match path.extension() {
+        Some(extension) => format!("{stem}.{}", extension.to_string_lossy()),
+        None => stem,
+    };
+    let current = path.file_name()?.to_string_lossy();
+    (name != current).then_some(name)
 }
 
 /// How many names `edits` writes.
@@ -476,6 +508,36 @@ mod tests {
         assert!(!edits.titles.contains_key(&6));
         assert_eq!(names_written(&edits), 2);
         assert!(super::edits([], Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_file_can_be_named_after_its_title() {
+        let titled = |title: &str| MediaInfo {
+            tags: vec![("TITLE".to_owned(), title.to_owned())],
+            ..file(Vec::new())
+        };
+        let path = Path::new("/Movies/anjaan.2014.mkv");
+        let name = |title: &str| name_from_title(&titled(title), path);
+        assert_eq!(name("Anjaan (2014)").as_deref(), Some("Anjaan (2014).mkv"));
+        // Release tags go, as they do from a file name.
+        assert_eq!(
+            name("Anjaan.2014.1080p.BluRay.x264").as_deref(),
+            Some("Anjaan (2014).mkv")
+        );
+        // A title with nothing to cut stays whole; a slash or colon can't.
+        assert_eq!(
+            name("Kill Bill: Vol. 1").as_deref(),
+            Some("Kill Bill- Vol. 1.mkv")
+        );
+        // A site's stamp is not a name, and a name already right is not offered.
+        assert_eq!(name("Anjaan - www.site.example"), None);
+        assert_eq!(name("Anjaan (2014) www.site.com"), None);
+        assert_eq!(name("  "), None);
+        assert_eq!(
+            name_from_title(&titled("Anjaan (2014)"), Path::new("/M/Anjaan (2014).mkv")),
+            None
+        );
+        assert_eq!(name_from_title(&file(Vec::new()), path), None);
     }
 
     #[test]

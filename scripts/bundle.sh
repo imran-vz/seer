@@ -72,7 +72,16 @@ cat > "$APP/Contents/Library/LaunchAgents/codes.imran.seer.worker.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature, enough to run locally. Distribution needs a Developer ID,
-# and an ad-hoc build registers its launch agent again whenever it changes.
-codesign --force --sign - "$APP" >/dev/null 2>&1
-echo "Built $APP ($VERSION)"
+# Signed with SEER_SIGN_IDENTITY, else the keychain's first valid Developer ID
+# Application or Apple Development identity, else ad hoc. A team signature
+# lets the launch agent outlive a rebuild: the system holds the agent to the
+# team, but an ad-hoc build to its own hash, so an ad-hoc Seer goes without
+# the agent (worker.rs). Distribution needs a Developer ID.
+identity() {
+    security find-identity -v -p codesigning 2>/dev/null | grep -v CSSMERR |
+        grep "\"$1: " | head -1 | awk '{print $2}'
+}
+IDENTITY=${SEER_SIGN_IDENTITY:-$(identity "Developer ID Application")}
+IDENTITY=${IDENTITY:-$(identity "Apple Development")}
+codesign --force --sign "${IDENTITY:--}" "$APP" >/dev/null
+echo "Built $APP ($VERSION), signed ${IDENTITY:-ad hoc}"
