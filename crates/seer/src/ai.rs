@@ -22,12 +22,15 @@ in Latin script, with its original release year. \
 The name usually carries quality, codec, language and site tags; none of that belongs in the title. \
 Use the duration and audio languages to tell apart works that share a title. \
 Give 0 for the year if you cannot tell it, and 0 for season and episode if this is a film. \
+For an episode, the year is the one the series began, and episode_title is the episode's own title; \
+leave episode_title empty for a film or when you cannot tell it. \
 Set recognised to false when the name does not identify a published film or series, \
 such as a camera file or a home video. A wrong title is worse than none, so do not guess.";
 
 /// For services that may not enforce the schema: say the shape in words too.
 const REPLY_FORMAT: &str = " Reply with one JSON object and nothing else, with exactly these keys: \
-recognised (boolean), title (string), year (integer), season (integer), episode (integer).";
+recognised (boolean), title (string), year (integer), season (integer), episode (integer), \
+episode_title (string).";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -193,15 +196,30 @@ pub fn suggest_name(provider: Provider, model: &str, key: &str, query: &Query) -
         Some((stem, ext)) => (stem, Some(ext)),
         None => (query.file_name.as_str(), None),
     };
+    let parsed = naming::parse(stem);
+    let episode = (number("season") > 0 && number("episode") > 0)
+        .then(|| (number("season") as u32, number("episode") as u32));
+    let episode_title = answer["episode_title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        // Failing that, the one in the file name, if it names the same episode.
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .filter(|parsed| episode.is_some() && parsed.episode == episode)
+                .and_then(|parsed| parsed.episode_title.clone())
+        });
     let identity = Identity {
         title: title.to_owned(),
         year: u16::try_from(number("year"))
             .ok()
             .filter(|y| (1880..=2100).contains(y)),
         // An id is only ever copied from the file name. A model would make one up.
-        imdb: naming::parse(stem).and_then(|parsed| parsed.imdb),
-        episode: (number("season") > 0 && number("episode") > 0)
-            .then(|| (number("season") as u32, number("episode") as u32)),
+        imdb: parsed.and_then(|parsed| parsed.imdb),
+        episode,
+        episode_title: episode.and(episode_title),
     };
     Ok(identity.file_name(extension))
 }
@@ -214,9 +232,10 @@ fn answer_schema() -> Value {
             "title": { "type": "string" },
             "year": { "type": "integer" },
             "season": { "type": "integer" },
-            "episode": { "type": "integer" }
+            "episode": { "type": "integer" },
+            "episode_title": { "type": "string" }
         },
-        "required": ["recognised", "title", "year", "season", "episode"],
+        "required": ["recognised", "title", "year", "season", "episode", "episode_title"],
         "additionalProperties": false
     })
 }

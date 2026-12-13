@@ -3,7 +3,8 @@
 //! Release names carry quality, codec, language and site tags that a media
 //! library does not want. This works out the title and year from such a name
 //! and writes them the way Jellyfin and Plex expect:
-//! `Title (Year).ext`, `Title (Year) [imdbid-tt1234567].ext`, `Show S01E02.ext`.
+//! `Title (Year).ext`, `Title (Year) [imdbid-tt1234567].ext`,
+//! `Show (Year) - S01E02 - Episode Title.ext`.
 //! It runs offline and never invents anything that is not in the name.
 
 /// What a file name says about the film or episode it holds.
@@ -15,18 +16,27 @@ pub struct Identity {
     pub imdb: Option<String>,
     /// Season and episode, for series.
     pub episode: Option<(u32, u32)>,
+    /// The episode's own title, when the name gives one after its number.
+    pub episode_title: Option<String>,
 }
 
 impl Identity {
     /// The library-friendly file name for this identity.
     pub fn file_name(&self, extension: Option<&str>) -> String {
         let mut name = sanitize(&self.title);
+        if let Some(year) = self.year {
+            name = format!("{name} ({year})");
+        }
         match self.episode {
-            Some((season, episode)) => name = format!("{name} S{season:02}E{episode:02}"),
-            None => {
-                if let Some(year) = self.year {
-                    name = format!("{name} ({year})");
+            Some((season, episode)) => {
+                name = format!("{name} - S{season:02}E{episode:02}");
+                if let Some(title) = self.episode_title.as_deref().map(sanitize)
+                    && !title.is_empty()
+                {
+                    name = format!("{name} - {title}");
                 }
+            }
+            None => {
                 if let Some(imdb) = &self.imdb {
                     name = format!("{name} [imdbid-{imdb}]");
                 }
@@ -62,9 +72,14 @@ pub fn parse(stem: &str) -> Option<Identity> {
         .iter()
         .position(|t| is_release_tag(t) || imdb_id(t).is_some());
     let limit = first_tag.unwrap_or(tokens.len());
-    // The last year before any release tag, so "Blade Runner 2049 2017" keeps
-    // 2049 in the title. A year in first place is the title itself ("1917").
-    let year = tokens[..limit]
+    // The last year before any release tag (or episode marker), so "Blade
+    // Runner 2049 2017" keeps 2049 in the title. A year in first place is
+    // the title itself ("1917").
+    let year_limit = match episode {
+        Some((i, _)) => i.min(limit),
+        None => limit,
+    };
+    let year = tokens[..year_limit]
         .iter()
         .enumerate()
         .skip(1)
@@ -72,11 +87,25 @@ pub fn parse(stem: &str) -> Option<Identity> {
         .next_back();
 
     let (end, year, episode) = match (episode, year, first_tag) {
-        (Some((i, numbers)), _, _) if i > 0 => (i, None, Some(numbers)),
+        (Some((i, numbers)), year, _) if i > 0 => match year {
+            Some((at, year)) => (at, Some(year), Some((i, numbers))),
+            None => (i, None, Some((i, numbers))),
+        },
         (_, Some((i, year)), _) => (i, Some(year), None),
         (_, None, Some(i)) if i > 0 => (i, None, None),
         _ => return None,
     };
+    // An episode's title runs from its number to the first release tag.
+    let episode_title = episode.and_then(|(i, _)| {
+        let rest = &tokens[i + 1..];
+        let stop = rest
+            .iter()
+            .position(|t| is_release_tag(t) || imdb_id(t).is_some())
+            .unwrap_or(rest.len());
+        let title = tidy_title(&rest[..stop].join(" "));
+        (!title.is_empty()).then_some(title)
+    });
+    let episode = episode.map(|(_, numbers)| numbers);
 
     let title = tokens[..end]
         .iter()
@@ -90,6 +119,7 @@ pub fn parse(stem: &str) -> Option<Identity> {
         year,
         imdb,
         episode,
+        episode_title,
     })
 }
 
@@ -319,12 +349,37 @@ mod tests {
     fn episodes() {
         assert_eq!(
             clean("Show.Name.S01E02.720p.HDTV.x264.mkv").as_deref(),
-            Some("Show Name S01E02.mkv")
+            Some("Show Name - S01E02.mkv")
         );
         assert_eq!(
             clean("Dark 2x05 German 1080p.mkv").as_deref(),
-            Some("Dark S02E05.mkv")
+            Some("Dark - S02E05.mkv")
         );
+    }
+
+    #[test]
+    fn episodes_keep_the_year_and_their_title() {
+        assert_eq!(
+            clean("Dexter (2006) - S02E01 - It's Alive! (1080p BluRay x265 ImE).mkv").as_deref(),
+            Some("Dexter (2006) - S02E01 - It's Alive!.mkv")
+        );
+        assert_eq!(
+            clean("Dexter (2006) - S02E06 - Dex, Lies, and Videotape (1080p BluRay x265 ImE).mkv")
+                .as_deref(),
+            Some("Dexter (2006) - S02E06 - Dex, Lies, and Videotape.mkv")
+        );
+        assert_eq!(
+            clean("doctor.who.2005.s01e01.rose.720p.hdtv.mkv").as_deref(),
+            Some("Doctor Who (2005) - S01E01 - Rose.mkv")
+        );
+        // A year after the episode number is not the show's.
+        assert_eq!(
+            parse("Show S01E01 Party Like It's 1999 1080p")
+                .unwrap()
+                .year,
+            None
+        );
+        assert_eq!(clean("Dexter (2006) - S02E01 - It's Alive!.mkv"), None);
     }
 
     #[test]
@@ -342,6 +397,7 @@ mod tests {
             year: Some(2018),
             imdb: None,
             episode: None,
+            episode_title: None,
         };
         assert_eq!(
             identity.file_name(Some("mkv")),
