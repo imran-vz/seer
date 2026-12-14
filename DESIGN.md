@@ -579,10 +579,18 @@ All in `ui.rs`; see its doc comments for signatures.
   readout. The aggregate trace is labelled "All streams"; a mixed
   aggregate is drawn so it cannot be taken for a video-only trace, which is
   `data_video`; audio-only files draw in `data_audio`.
-- **Clean Up.** One sheet that fills the window (`Sheet::fill`) for every
-  video under the current folder, subfolders included: rules, a table,
-  a footer. **Rules** are segmented controls above the table and are
-  remembered: Stream names (Leave, Standard, Remove), Subtitles (Keep
+- **Clean Up.** One sheet that fills the window (`Sheet::fill`). Streams
+  opens first. File Names shares the folder listing, but each tab has
+  its own ticks, sort and Show filter. Only the active tab applies changes.
+  **File Names** starts with the current folder. Include subfolders
+  extends the review to every video below it. The table pairs each
+  current name with the inspector’s offline suggestion. It starts on
+  Changes, with eligible files ticked. All includes unchanged files.
+  Taken names and suggestions that collide in the same folder stay
+  visible and unticked. Rename 12 Files changes only file names. The job
+  checks destinations again and never replaces an existing file.
+  **Streams** includes subfolders. The segmented controls above the table
+  remember the rules for Stream names (Leave, Standard, Remove), Subtitles (Keep
   All, English Only; the default), Duplicate tracks (Keep All, Best
   Only), and Show (All, Changes). A rule marks streams; it never hides
   what it marked. English Only keeps English and forced English
@@ -601,9 +609,8 @@ All in `ui.rs`; see its doc comments for signatures.
   header would give it another ("File name · From its title",
   "anjaan.2014.mkv → Anjaan (2014).mkv"; release tags are cut from the
   title as from a file name, and a title with a web address is never
-  offered). The file name is only ever ticked by hand, film by film; no
-  rule marks it. Each line shows its
-  identity ("Audio 2 · Mono AAC Tamil"), the name with the old one struck
+  offered). This header-based name is only ever ticked by hand, film by film.
+  Each line shows its identity ("Audio 2 · Mono AAC Tamil"), the name with the old one struck
   through, an arrow and the new one, the reason in small secondary text,
   then Rename and Remove checkboxes in fixed columns. A flagged name is
   ticked; a name that is merely not the standard one is offered unticked.

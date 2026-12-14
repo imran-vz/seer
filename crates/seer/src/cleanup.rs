@@ -1,8 +1,9 @@
-//! Clean Up: every video under a folder, at any depth, in one table, with
-//! what could be tidied in each. Shown in a sheet over the window
-//! (`ui::Sheet`).
+//! Clean Up: one sheet with two views of the videos under a folder.
 //!
-//! Each row is a film: its name and year, how many streams it has and what
+//! File Names uses the inspector’s suggestions. It shares the folder walk
+//! and job with Streams, but has its own marks and never edits streams.
+//!
+//! In Streams each row is a film: its name and year, how many streams it has and what
 //! they are by kind, and what Clean Up would change. Unfolding a film lists
 //! its streams, each of which can be renamed or left out. The options
 //! above the table are rules that mark streams in every film at once
@@ -21,6 +22,8 @@
 //! alone; a file that has been rewritten is read again, so what the table
 //! says of it is true of the new file.
 
+mod names;
+
 use crate::browser::folder_name;
 use crate::jobs::{Jobs, Kind as JobKind};
 use crate::library::{Library, Probe, probe_one};
@@ -31,6 +34,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use names::{NameReview, Tab};
 use seer_core::cleanup::{self, Copies, Counts, Names, Options, Plan, Rename, Subtitles};
 use seer_core::format;
 use seer_core::fs::{Entry, Kind, natural_cmp};
@@ -106,10 +110,14 @@ struct Video {
     expanded: bool,
     /// Ticked: Clean Up takes it on when something in it is marked.
     chosen: bool,
+    /// File Names has its own tick and receipt, independent of Streams.
+    rename_chosen: bool,
+    renamed: bool,
+    suggestion: Option<cleanup::Suggestion>,
 }
 
 impl Video {
-    fn new(path: PathBuf, root: &Path, probe: Probe, options: &Options) -> Video {
+    fn new(path: PathBuf, root: &Path) -> Video {
         let mut video = Video {
             path: PathBuf::new(),
             place: SharedString::default(),
@@ -120,13 +128,15 @@ impl Video {
             summary: Default::default(),
             plan: Plan::default(),
             file_name: None,
-            state: FileState::Unreadable,
+            state: FileState::Waiting,
             cleaned: false,
             expanded: false,
             chosen: true,
+            rename_chosen: true,
+            renamed: false,
+            suggestion: None,
         };
         video.moved(path, root);
-        video.read(probe, options);
         video
     }
 
@@ -180,7 +190,7 @@ struct Changes {
     edits: Edits,
     names: usize,
     streams: usize,
-    /// The file is given the name its title gives it.
+    /// The file itself is renamed.
     renamed: bool,
     /// At least one stream stays. A file cannot lose them all.
     keeps: bool,
@@ -203,7 +213,7 @@ struct Totals {
     files: usize,
     names: usize,
     streams: usize,
-    /// Files to be given the name their title gives them.
+    /// Files to rename.
     renamed: usize,
     /// Files whose contents change, so they are copied and their originals
     /// go to the Trash. A file that is only renamed is not.
@@ -217,6 +227,7 @@ struct Totals {
 /// The job this sheet started, and the file each of its items is.
 struct Run {
     id: usize,
+    kind: JobKind,
     progress: Arc<Progress>,
     items: Vec<usize>,
     /// Where the files it renames go, by file.
@@ -397,6 +408,8 @@ fn column_widths(room: Pixels) -> [Pixels; 7] {
 
 pub struct Cleanup {
     root: PathBuf,
+    tab: Tab,
+    names: NameReview,
     /// The rules that mark streams in every file.
     options: Options,
     /// Every video found, in the order found. Indexes never change: marks
@@ -421,7 +434,9 @@ pub struct Cleanup {
     mark_anchor: Option<(usize, usize)>,
     sort: (Sort, bool),
     show: Show,
-    /// Videos looked at so far, read or not.
+    /// Stashed when switching tabs so each keeps its own filter.
+    other_show: Show,
+    /// The first `checked` videos have been probed for Streams.
     checked: usize,
     total: Option<usize>,
     /// Some of the videos are in subfolders, so the counts are more than
@@ -450,6 +465,8 @@ impl Cleanup {
     pub fn new(root: PathBuf, options: Options, cx: &mut Context<Self>) -> Self {
         let mut this = Cleanup {
             root,
+            tab: Tab::Streams,
+            names: NameReview::default(),
             options,
             files: Vec::new(),
             unread: Vec::new(),
@@ -462,6 +479,7 @@ impl Cleanup {
             mark_anchor: None,
             sort: (Sort::Name, true),
             show: Show::All,
+            other_show: Show::Changes,
             checked: 0,
             total: None,
             deep: false,
@@ -521,9 +539,8 @@ impl Cleanup {
         }
     }
 
-    /// What Clean Up would do to file `f` as it is marked. Nothing for a
-    /// file that could not be read.
-    fn changes(&self, f: usize) -> Changes {
+    /// What Streams would do to file `f`. Nothing for a file that could not be read.
+    fn stream_changes(&self, f: usize) -> Changes {
         let file = &self.files[f];
         let Some(info) = &file.info else {
             return Changes {
@@ -561,17 +578,45 @@ impl Cleanup {
         }
     }
 
+    fn available(&self, f: usize) -> bool {
+        self.files[f].open()
+            || (self.tab == Tab::FileNames && self.files[f].state == FileState::Unreadable)
+    }
+
+    fn chosen(&self, f: usize) -> bool {
+        match self.tab {
+            Tab::Streams => self.files[f].chosen,
+            Tab::FileNames => self.files[f].rename_chosen,
+        }
+    }
+
+    fn set_chosen(&mut self, f: usize, on: bool) {
+        match self.tab {
+            Tab::Streams => self.files[f].chosen = on,
+            Tab::FileNames => self.files[f].rename_chosen = on,
+        }
+    }
+
     /// Whether file `f` can be ticked: it can be changed and what is marked
     /// in it can be done.
     fn choosable(&self, f: usize) -> bool {
-        let changes = self.changes(f);
-        self.files[f].open() && changes.any() && changes.keeps
+        if !self.available(f) {
+            return false;
+        }
+        if self.tab == Tab::FileNames {
+            return self.files[f]
+                .suggestion
+                .as_ref()
+                .is_some_and(|s| s.conflict.is_none());
+        }
+        let changes = self.stream_changes(f);
+        changes.any() && changes.keeps
     }
 
     /// Whether every listed film that can be ticked is.
     fn all_chosen(&self) -> bool {
         let mut choosable = self.order.iter().filter(|f| self.choosable(**f)).peekable();
-        choosable.peek().is_some() && choosable.all(|f| self.files[*f].chosen)
+        choosable.peek().is_some() && choosable.all(|f| self.chosen(*f))
     }
 
     /// Ticks every listed film, or unticks them all when they already are.
@@ -580,8 +625,8 @@ impl Cleanup {
             return;
         }
         let chosen = !self.all_chosen();
-        for &f in &self.order {
-            self.files[f].chosen = chosen;
+        for at in 0..self.order.len() {
+            self.set_chosen(self.order[at], chosen);
         }
         cx.notify();
     }
@@ -598,10 +643,10 @@ impl Cleanup {
         match ends {
             Some((a, b)) => {
                 for at in a.min(b)..=a.max(b) {
-                    self.files[self.order[at]].chosen = on;
+                    self.set_chosen(self.order[at], on);
                 }
             }
-            None => self.files[f].chosen = on,
+            None => self.set_chosen(f, on),
         }
         self.tick_anchor = Some(f);
         cx.notify();
@@ -664,12 +709,21 @@ impl Cleanup {
     /// and have something marked.
     fn totals(&self) -> Totals {
         let mut totals = Totals::default();
-        for f in (0..self.files.len()).filter(|f| self.files[*f].open()) {
-            let changes = self.changes(f);
+        if self.tab == Tab::FileNames {
+            totals.files = self
+                .order
+                .iter()
+                .filter(|&&f| self.chosen(f) && self.choosable(f))
+                .count();
+            totals.renamed = totals.files;
+            return totals;
+        }
+        for f in (0..self.checked).filter(|f| self.files[*f].open()) {
+            let changes = self.stream_changes(f);
             match (changes.any(), changes.keeps) {
                 (false, _) => {}
                 (true, false) => totals.emptied += 1,
-                (true, true) if !self.files[f].chosen => totals.unticked += 1,
+                (true, true) if !self.chosen(f) => totals.unticked += 1,
                 (true, true) => {
                     totals.files += 1;
                     totals.names += changes.names;
@@ -717,13 +771,28 @@ impl Cleanup {
                             (FileState::Waiting, true)
                         }
                         Stage::Done => {
-                            file.cleaned = true;
                             if let Some(to) = run.renames.get(f) {
                                 moved.push((file.path.clone(), to.clone()));
                                 file.moved(to.clone(), &self.root);
                             }
-                            rewritten.push(*f);
-                            (FileState::Reading, true)
+                            if run.kind == JobKind::Rename {
+                                // Nothing inside the file changed. Keep stream marks
+                                // and update only the header-based name offer.
+                                file.suggestion = None;
+                                file.renamed = true;
+                                self.file_names.remove(f);
+                                file.file_name = file
+                                    .info
+                                    .as_ref()
+                                    .and_then(|info| cleanup::name_from_title(info, &file.path))
+                                    .map(Into::into);
+                                (FileState::Waiting, true)
+                            } else {
+                                file.cleaned = true;
+                                file.renamed = false;
+                                rewritten.push(*f);
+                                (FileState::Reading, true)
+                            }
                         }
                         Stage::Failed(reason) => (FileState::Failed(reason.into()), true),
                     };
@@ -749,7 +818,7 @@ impl Cleanup {
                 .collect();
             for (f, file) in self.files.iter_mut().enumerate() {
                 let elsewhere = !ours.contains(&f) && taken.contains(file.path.as_path());
-                if elsewhere && file.open() {
+                if elsewhere && (file.open() || file.state == FileState::Unreadable) {
                     file.state = FileState::Elsewhere;
                     changed = true;
                 } else if !elsewhere && file.state == FileState::Elsewhere {
@@ -801,50 +870,66 @@ impl Cleanup {
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
         let (root, cancel) = (self.root.clone(), self.cancel.clone());
-        let cache = Library::global(cx).read(cx).cache();
-        self.scan = Some(cx.spawn(async move |this, cx| {
-            let walk = (root.clone(), cancel.clone());
-            let found = cx
-                .background_spawn(async move { titles::video_files(&walk.0, &walk.1) })
-                .await;
-            let paths = found.files;
-            if this
-                .update(cx, |this, cx| {
-                    this.total = Some(paths.len());
-                    this.deep = paths.iter().any(|path| path.parent() != Some(&root))
-                        || found.unread.iter().any(|place| place.path != root);
-                    this.unread = found.unread;
-                    this.rebuild_rows();
-                    cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (files, unread) = cx
+                .background_spawn(async move {
+                    let found = titles::video_files(&root, &cancel);
+                    let files = found
+                        .files
+                        .into_iter()
+                        .map(|path| Video::new(path, &root))
+                        .collect::<Vec<_>>();
+                    (files, found.unread)
                 })
-                .is_err()
-            {
-                return;
-            }
+                .await;
+            this.update(cx, |this, cx| {
+                this.total = Some(files.len());
+                this.deep = files
+                    .iter()
+                    .any(|file| file.path.parent() != Some(&this.root))
+                    || unread.iter().any(|place| place.path != this.root);
+                this.unread = unread;
+                this.files = files;
+                this.sync(cx);
+                this.scan_streams(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
 
+    /// Only Streams needs probes. Switching tabs drops the pending task.
+    /// Resume at the first unfinished batch, using the files' current paths.
+    fn scan_streams(&mut self, cx: &mut Context<Self>) {
+        self.scanning = self.checked < self.files.len();
+        self.resort();
+        cx.notify();
+        if !self.scanning {
+            return;
+        }
+        let cache = Library::global(cx).read(cx).cache();
+        let paths = self.files[self.checked..]
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        self.scan = Some(cx.spawn(async move |this, cx| {
             for batch in paths.chunks(8) {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
                 let (batch, cache) = (batch.to_vec(), cache.clone());
                 let read = cx
                     .background_spawn(async move {
                         batch
                             .into_iter()
-                            .map(|path| {
-                                let probe = probe_one(&path, cache.as_deref());
-                                (path, probe)
-                            })
+                            .map(|path| probe_one(&path, cache.as_deref()))
                             .collect::<Vec<_>>()
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    this.checked += read.len();
-                    let options = this.options;
-                    for (path, probe) in read {
-                        let video = Video::new(path, &this.root, probe, &options);
-                        this.files.push(video);
+                    for probe in read {
+                        let file = &mut this.files[this.checked];
+                        file.read(probe, &this.options);
+                        this.checked += 1;
                     }
+                    this.scanning = this.checked < this.files.len();
                     this.resort();
                     this.sync(cx);
                     cx.notify();
@@ -853,11 +938,6 @@ impl Cleanup {
                     return;
                 }
             }
-            this.update(cx, |this, cx| {
-                this.scanning = false;
-                cx.notify();
-            })
-            .ok();
         }));
     }
 
@@ -869,7 +949,7 @@ impl Cleanup {
             Show::Changes => {
                 file.cleaned
                     || !matches!(file.state, FileState::Waiting | FileState::Unreadable)
-                    || self.changes(f).any()
+                    || self.stream_changes(f).any()
             }
         }
     }
@@ -879,14 +959,18 @@ impl Cleanup {
     /// rules change; never for a single mark, so a row does not move or
     /// vanish under the pointer.
     fn resort(&mut self) {
+        if self.tab == Tab::FileNames {
+            self.sort_names();
+            return;
+        }
         let (sort, ascending) = self.sort;
-        let mut order: Vec<usize> = (0..self.files.len()).filter(|f| self.listed(*f)).collect();
+        let mut order: Vec<usize> = (0..self.checked).filter(|f| self.listed(*f)).collect();
         let facts: HashMap<usize, SortFacts> = order
             .iter()
             .map(|&f| {
                 let file = &self.files[f];
                 let changes = match sort {
-                    Sort::Changes => self.changes(f).count(),
+                    Sort::Changes => self.stream_changes(f).count(),
                     _ => 0,
                 };
                 let facts = SortFacts {
@@ -911,6 +995,9 @@ impl Cleanup {
         let mut rows = Vec::new();
         for &f in &self.order {
             rows.push(Row::File(f));
+            if self.tab == Tab::FileNames {
+                continue;
+            }
             let file = &self.files[f];
             let Some(info) = file.info.as_ref().filter(|_| file.expanded) else {
                 continue;
@@ -927,7 +1014,15 @@ impl Cleanup {
             }
             rows.extend((0..info.streams.len()).map(|s| Row::Stream(f, s)));
         }
-        if self.show == Show::All {
+        if self.tab == Tab::FileNames {
+            rows.extend(
+                self.unread
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, place)| self.includes_unread(place))
+                    .map(|(i, _)| Row::Unread(i)),
+            );
+        } else if self.show == Show::All {
             rows.extend((0..self.unread.len()).map(Row::Unread));
         }
         self.rows = rows;
@@ -1000,45 +1095,67 @@ impl Cleanup {
 
     /// How many videos were found but could not be read.
     fn unreadable(&self) -> usize {
-        self.files.iter().filter(|file| file.info.is_none()).count()
+        self.files[..self.checked]
+            .iter()
+            .filter(|file| file.info.is_none())
+            .count()
     }
 
-    /// Starts a job that rewrites each marked file once, names and streams
-    /// together. The sheet shows it while it is open; closing the sheet
-    /// leaves it running.
+    /// Starts one job for the active tab. Closing the sheet leaves it running.
     fn apply(&mut self, cx: &mut Context<Self>) {
         // The table is approved whole: not while rows can still arrive.
         if self.applying() || self.scanning {
             return;
         }
-        // In the table's order, then any file the filter hides.
-        let listed: HashSet<usize> = self.order.iter().copied().collect();
-        let rest = (0..self.files.len()).filter(|f| !listed.contains(f));
+        // Only Streams can have marks outside the current view. File Names
+        // must never rename a file hidden by the subfolder switch.
+        let mut order = self.order.clone();
+        if self.tab == Tab::Streams && order.len() < self.files.len() {
+            let listed: HashSet<usize> = order.iter().copied().collect();
+            order.extend((0..self.files.len()).filter(|f| !listed.contains(f)));
+        }
         let mut index: HashMap<PathBuf, usize> = HashMap::new();
         let mut renames: HashMap<usize, PathBuf> = HashMap::new();
         let (mut names, mut streams) = (0, 0);
         let mut files: Vec<(PathBuf, Edits)> = Vec::new();
-        for f in self.order.iter().copied().chain(rest) {
-            if !self.files[f].open() || !self.files[f].chosen {
+        for f in order {
+            if !self.available(f) || !self.chosen(f) {
                 continue;
             }
-            let changes = self.changes(f);
-            if !changes.any() || !changes.keeps {
-                continue;
-            }
-            // A file given a new name has had a name fixed.
-            names += changes.names + usize::from(changes.renamed);
-            streams += changes.streams;
-            if let Some(name) = &changes.edits.file_name {
+            let edits = match self.tab {
+                Tab::FileNames => {
+                    let Some(edits) = self.files[f]
+                        .suggestion
+                        .as_ref()
+                        .and_then(cleanup::Suggestion::edits)
+                    else {
+                        continue;
+                    };
+                    edits
+                }
+                Tab::Streams => {
+                    let changes = self.stream_changes(f);
+                    if !changes.any() || !changes.keeps {
+                        continue;
+                    }
+                    names += changes.names + usize::from(changes.renamed);
+                    streams += changes.streams;
+                    changes.edits
+                }
+            };
+            if let Some(name) = &edits.file_name {
                 renames.insert(f, self.files[f].path.with_file_name(name));
             }
             index.insert(self.files[f].path.clone(), f);
-            files.push((self.files[f].path.clone(), changes.edits));
+            files.push((self.files[f].path.clone(), edits));
         }
         if files.is_empty() {
             return;
         }
-        let kind = JobKind::rewrite(names, streams);
+        let kind = match self.tab {
+            Tab::Streams => JobKind::rewrite(names, streams),
+            Tab::FileNames => JobKind::Rename,
+        };
         let jobs = Jobs::global(cx);
         let started = jobs.update(cx, |jobs, cx| jobs.rewrite(kind, files, cx));
         let Some(started) = started else {
@@ -1049,6 +1166,7 @@ impl Cleanup {
         };
         self.run = Some(Run {
             id: started.id,
+            kind,
             progress: started.progress,
             // The job's items, in its order, as files of this table.
             items: started
@@ -1131,6 +1249,9 @@ impl Cleanup {
     /// subfolders, so it can be squared with the folder's own list.
     fn status(&self) -> String {
         let folder = folder_name(&self.root);
+        if self.tab == Tab::FileNames {
+            return self.name_status(&folder);
+        }
         let deep = if self.deep {
             ", including subfolders"
         } else {
@@ -1244,16 +1365,7 @@ impl Cleanup {
             }),
             cx,
         );
-        let this = cx.entity().downgrade();
-        let show = ui::segmented(
-            "cleanup-show",
-            &[(Show::All, "All"), (Show::Changes, "Changes")],
-            self.show,
-            move |show, _, cx| {
-                this.update(cx, |this, cx| this.set_show(show, cx)).ok();
-            },
-            cx,
-        );
+        let show = self.show_switch(cx);
         div()
             .flex()
             .flex_none()
@@ -1270,52 +1382,32 @@ impl Cleanup {
             .child(group("Show", size::MODE_SWITCH_SMALL, show))
     }
 
+    fn show_switch(&self, cx: &mut Context<Self>) -> Div {
+        let this = cx.entity().downgrade();
+        ui::segmented(
+            "cleanup-show",
+            &[(Show::All, "All"), (Show::Changes, "Changes")],
+            self.show,
+            move |show, _, cx| {
+                this.update(cx, |this, cx| this.set_show(show, cx)).ok();
+            },
+            cx,
+        )
+    }
+
     /// The table's titles. Each sorts by its column, and again to reverse;
     /// each is a tab stop. Before them, the button that unfolds every film.
     fn render_header(&self, widths: [Pixels; 7], cx: &mut Context<Self>) -> Div {
         let t = Theme::of(cx).clone();
         let (sort, ascending) = self.sort;
-        let all = self.all_expanded();
-        let unfold = ui::IconButton::new(
-            "unfold-all",
-            if all {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            },
-            if all {
-                "Hide Every Film’s Streams"
-            } else {
-                "Show Every Film’s Streams"
-            },
-        )
-        .accessible_label("Every film’s streams")
-        .pressed(all)
-        .small()
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)));
         let weak = cx.entity().downgrade();
         let choose = ui::Checkbox::new("choose-all", self.all_chosen())
-            .accessible_label("Clean up every film listed")
+            .accessible_label("Select all listed videos")
             .disabled(self.applying() || !self.order.iter().any(|f| self.choosable(*f)))
             .on_toggle(move |_, _, cx| {
                 weak.update(cx, |this, cx| this.choose_all(cx)).ok();
             });
-        let titles = COLUMNS.iter().zip(widths).map(|(column, width)| {
-            let by = column.sort();
-            ui::column_title(
-                column.title(),
-                column.title(),
-                column.numeric(),
-                (by == sort).then_some(ascending),
-                true,
-                cx,
-            )
-            .flex_none()
-            .w(width)
-            .ml(column.gap())
-            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(by, cx)))
-        });
-        div()
+        let header = div()
             .flex()
             .flex_none()
             .items_center()
@@ -1334,8 +1426,45 @@ impl Cleanup {
                     .w(size::CHECKBOX)
                     .mr(size::GAP)
                     .child(choose)
-                    .tip("Tick or untick every film listed", None),
+                    .tip("Tick or untick every video listed", None),
+            );
+        if self.tab == Tab::FileNames {
+            return self.name_columns(header, cx);
+        }
+        let all = self.all_expanded();
+        let unfold = ui::IconButton::new(
+            "unfold-all",
+            if all {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            if all {
+                "Hide Every Film’s Streams"
+            } else {
+                "Show Every Film’s Streams"
+            },
+        )
+        .accessible_label("Every film’s streams")
+        .pressed(all)
+        .small()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)));
+        let titles = COLUMNS.iter().zip(widths).map(|(column, width)| {
+            let by = column.sort();
+            ui::column_title(
+                column.title(),
+                column.title(),
+                column.numeric(),
+                (by == sort).then_some(ascending),
+                true,
+                cx,
             )
+            .flex_none()
+            .w(width)
+            .ml(column.gap())
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(by, cx)))
+        });
+        header
             .child(
                 div()
                     .flex()
@@ -1375,7 +1504,7 @@ impl Cleanup {
                 None,
             ),
             FileState::Waiting => {
-                let changes = self.changes(f);
+                let changes = self.stream_changes(f);
                 match (changes.any(), changes.keeps, file.cleaned) {
                     (true, false, _) => cell
                         .text_color(t.orange)
@@ -1461,16 +1590,17 @@ impl Cleanup {
         // Its tick, once something in it is marked: only ticked films are
         // cleaned up.
         let weak = cx.entity().downgrade();
-        let choose = (self.choosable(f) || (file.chosen && !file.open() && self.changes(f).any()))
-            .then(|| {
-                ui::Checkbox::new(("choose", f), file.chosen)
-                    .accessible_label(format!("Clean up {}", file.title))
-                    .disabled(self.applying() || !file.open())
-                    .on_toggle(move |on, window, cx| {
-                        let run = window.modifiers().shift;
-                        weak.update(cx, |this, cx| this.choose(f, on, run, cx)).ok();
-                    })
-            });
+        let choose = (self.choosable(f)
+            || (file.chosen && !file.open() && self.stream_changes(f).any()))
+        .then(|| {
+            ui::Checkbox::new(("choose", f), file.chosen)
+                .accessible_label(format!("Clean up {}", file.title))
+                .disabled(self.applying() || !file.open())
+                .on_toggle(move |on, window, cx| {
+                    let run = window.modifiers().shift;
+                    weak.update(cx, |this, cx| this.choose(f, on, run, cx)).ok();
+                })
+        });
         let year = file.year.map(|year| year.to_string()).unwrap_or_default();
         let streams = match readable {
             true => file.counts.total().to_string(),
@@ -1813,6 +1943,7 @@ impl Cleanup {
         let widths = column_widths(table_room(window));
         range
             .map(|r| match self.rows[r] {
+                Row::File(f) if self.tab == Tab::FileNames => self.render_name(f, r, cx),
                 Row::File(f) => self.render_file(f, widths, cx),
                 Row::Marks(f) => self.render_marks(f, cx),
                 Row::FileName(f) => {
@@ -2142,6 +2273,9 @@ impl Render for Cleanup {
             .into_any_element();
         }
 
+        if !self.applying() {
+            sheet = sheet.accessory(self.tabs(cx));
+        }
         let widths = column_widths(table_room(window));
         let table = match self.rows.is_empty() {
             true => div()
@@ -2151,6 +2285,8 @@ impl Render for Cleanup {
                 .justify_center()
                 .text_color(t.secondary_label)
                 .child(match self.scanning {
+                    true if self.tab == Tab::FileNames => "Checking file names…",
+                    false if self.tab == Tab::FileNames => self.empty_names(),
                     true => "No changes found yet.",
                     false => "Nothing to change with these rules. Show All lists every video.",
                 })
@@ -2172,7 +2308,10 @@ impl Render for Cleanup {
                 .min_h_0()
                 .text_size(text::BODY)
                 .line_height(text::BODY_LINE)
-                .child(self.render_options(cx))
+                .child(match self.tab {
+                    Tab::Streams => self.render_options(cx),
+                    Tab::FileNames => self.name_options(cx),
+                })
                 .child(self.render_header(widths, cx))
                 .child(
                     div().relative().flex_1().min_h_0().child(table).child(
@@ -2201,6 +2340,9 @@ impl Render for Cleanup {
             let total = detail.items;
             let at = detail.active.unwrap_or(detail.files_done as usize) + 1;
             let note = match stopping {
+                false if run.kind == JobKind::Rename => {
+                    format!("Renaming file {} of {total}…", at.min(total))
+                }
                 true => "Stopping… The file in hand is left as it was.".to_owned(),
                 false => format!(
                     "Rewriting file {} of {total}. It carries on if you close this.",
@@ -2210,7 +2352,7 @@ impl Render for Cleanup {
             sheet
                 .note(div().font_features(theme::tabular()).child(note))
                 .button(
-                    ui::Button::new("stop-cleanup", JobKind::rewrite(1, 1).stop_label())
+                    ui::Button::new("stop-cleanup", run.kind.stop_label())
                         .disabled(stopping)
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 )
@@ -2219,6 +2361,8 @@ impl Render for Cleanup {
                         .primary()
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                 )
+        } else if self.tab == Tab::FileNames {
+            self.name_footer(sheet, totals.files, cx)
         } else if self.scanning {
             // Rows arrive while the scan runs; the table is approved once
             // it is whole, so Clean Up waits for the scan.

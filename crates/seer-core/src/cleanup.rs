@@ -5,9 +5,8 @@
 //! each with its reason. It only proposes; the person reviews the marks,
 //! changes any of them, and [`edits`] turns what is left into the rewrite.
 //!
-//! [`name_from_title`] is the one change to the file itself on offer: the
-//! name the title in its header would give it. Never marked by a rule; the
-//! person ticks it, file by file.
+//! Streams offers [`name_from_title`] one file at a time. File Names uses
+//! [`suggestions`] instead, without reading streams or applying their rules.
 //!
 //! [`Counts`], [`describe`] and [`film`] are the summary: how many streams
 //! of each kind a file has, what they are, and the title and year its path
@@ -20,7 +19,63 @@ use crate::recommend;
 use crate::remux::Edits;
 use crate::titles::{self, Fix, Reason, Target};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// A proposed file name, including conflicts so the review can explain them.
+#[derive(Debug)]
+pub struct Suggestion {
+    pub name: String,
+    pub conflict: Option<Conflict>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    Taken,
+    Duplicate,
+}
+
+impl Suggestion {
+    /// File Names can only ever issue a rename, even with stream rules set.
+    pub fn edits(&self) -> Option<Edits> {
+        self.conflict.is_none().then(|| Edits {
+            file_name: Some(self.name.clone()),
+            ..Edits::default()
+        })
+    }
+}
+
+/// The inspector's offline suggestion for each path, in order. Check the
+/// disk and the batch: when several releases want the same name in one
+/// folder, leave them all out. Compare conservatively on case-insensitive
+/// volumes. The job checks the destination again when it runs.
+pub fn suggestions(paths: &[PathBuf]) -> Vec<Option<Suggestion>> {
+    let mut seen = HashMap::new();
+    let mut proposals: Vec<Option<Suggestion>> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(naming::suggest)
+        else {
+            proposals.push(None);
+            continue;
+        };
+        let target = path.with_file_name(name.to_lowercase());
+        let conflict = if crate::remux::renamed(path, &name).is_err() {
+            Some(Conflict::Taken)
+        } else if let Some(previous) = seen.insert(target, proposals.len()) {
+            if let Some(other) = &mut proposals[previous] {
+                other.conflict = Some(Conflict::Duplicate);
+            }
+            Some(Conflict::Duplicate)
+        } else {
+            None
+        };
+        proposals.push(Some(Suggestion { name, conflict }));
+    }
+    proposals
+}
 
 /// What to do with stream names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -353,6 +408,55 @@ fn bare_year(name: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_names_skip_collisions_and_only_rename_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let paths = [
+            "Dexter (2006) - S02E01 - It's Alive! (1080p BluRay x265 ImE).mkv",
+            "Dexter.S02E02.1080p.mkv",
+            "Dexter.S02E02.720p.mkv",
+            "other/Dexter.S02E02.720p.mkv",
+            "Dexter.S02E03.720p.mkv",
+            "Dexter - S02E03.mkv",
+            "unrecognised.mkv",
+        ]
+        .map(|name| root.join(name));
+        for path in &paths {
+            std::fs::write(path, b"video").unwrap();
+        }
+        let plan = suggestions(&paths);
+        assert_eq!(plan[4].as_ref().unwrap().conflict, Some(Conflict::Taken));
+        for i in [1, 2] {
+            assert_eq!(
+                plan[i].as_ref().unwrap().conflict,
+                Some(Conflict::Duplicate)
+            );
+        }
+        assert!(plan[5].is_none() && plan[6].is_none());
+        let jobs: Vec<_> = paths
+            .iter()
+            .zip(plan)
+            .filter_map(|(path, proposal)| Some((path.clone(), proposal?.edits()?)))
+            .collect();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|(_, edits)| !edits.rewrites()));
+        let outcome = crate::remux::rewrite_all(&jobs, &crate::job::Progress::default());
+        assert_eq!(outcome.done, 2);
+        assert_eq!(
+            std::fs::read(root.join("Dexter (2006) - S02E01 - It's Alive!.mkv")).unwrap(),
+            b"video"
+        );
+        assert!(root.join("other/Dexter - S02E02.mkv").exists());
+        assert!(
+            paths[1..3]
+                .iter()
+                .chain(&paths[4..])
+                .all(|path| path.exists())
+        );
+    }
 
     fn stream(index: usize, kind: StreamKind, codec: &str) -> Stream {
         Stream::new(index, kind, codec)

@@ -318,7 +318,7 @@ pub fn rewrite(
     };
     if !edits.rewrites() {
         if target != path {
-            std::fs::rename(path, &target).context("could not rename the file")?;
+            rename_file(path, &target).context("could not rename the file")?;
         }
         progress(1.);
         return Ok(());
@@ -331,6 +331,24 @@ pub fn rewrite(
     }
     std::fs::rename(&temporary, &target).context("could not put the new file in place")
 }
+
+/// Refuse a destination created between the review and the rename, even
+/// between the last check and the system call.
+#[cfg(target_os = "macos")]
+fn rename_file(path: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(path.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and live through the call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+use std::fs::rename as rename_file;
 
 /// Where `path` goes when it is named `name`, in the same folder. Refused
 /// when the name can't be a file's, or another file already has it. A
@@ -345,7 +363,7 @@ pub fn renamed(path: &Path, name: &str) -> Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            match (std::fs::metadata(path), std::fs::metadata(&target)) {
+            match (path.symlink_metadata(), target.symlink_metadata()) {
                 (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
                 _ => false,
             }
@@ -457,6 +475,29 @@ mod tests {
         let to = dir.path().join("Anjaan (2014).mkv");
         assert_eq!(std::fs::read(&to).unwrap(), b"not even a video");
         assert_eq!(ended, 1.);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclusive_rename_allows_a_case_change_but_never_replaces_a_new_arrival() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("film.mkv");
+        let to = dir.path().join("Film.mkv");
+        std::fs::write(&from, b"source").unwrap();
+        super::rename_file(&from, &to).unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path(),
+            to
+        );
+        let taken = dir.path().join("other.mkv");
+        std::fs::write(&taken, b"other").unwrap();
+        assert!(super::rename_file(&to, &taken).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"other");
     }
 
     #[test]

@@ -21,7 +21,7 @@ This document outlines the planned features and development milestones for Seer.
 - 🟢 New folder creation
 - 🟢 Reveal in Finder
 - 🟢 Live reload when a folder changes
-- ⚪ Bulk rename
+- 🟢 Bulk rename videos with the inspector’s suggestions
 - ⚪ Filters and search
 - ⚪ Folders from selection
 

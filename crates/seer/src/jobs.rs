@@ -61,6 +61,8 @@ pub enum JobsEvent {
 pub enum Kind {
     Copy,
     Move,
+    /// File names only, without changing contents.
+    Rename,
     /// Stream names put right in place, this many across the files.
     FixNames {
         names: usize,
@@ -111,6 +113,7 @@ impl Kind {
         match self {
             Kind::Copy => "Stop Copy",
             Kind::Move => "Stop Move",
+            Kind::Rename => "Stop Rename",
             Kind::FixNames { .. } | Kind::RemoveStreams { .. } | Kind::CleanUp { .. } => {
                 "Stop Rewrite"
             }
@@ -138,6 +141,7 @@ impl Kind {
         match self {
             Kind::Copy => format!("Copying {}", format::count(count, "item")),
             Kind::Move => format!("Moving {}", format::count(count, "item")),
+            Kind::Rename => format!("Renaming {}", format::count(count, "file")),
             Kind::FixNames { names } => format!("Fixing {}", format::count(names, "name")),
             Kind::RemoveStreams { streams } => {
                 format!("Removing {}", format::count(streams, "stream"))
@@ -158,7 +162,9 @@ impl Kind {
             Kind::RemoveStreams { .. } if count > 1 => {
                 format!("{action} from {}", format::count(count, "file"))
             }
-            Kind::RemoveStreams { .. } | Kind::CleanUp { .. } | Kind::Reencode => action,
+            Kind::Rename | Kind::RemoveStreams { .. } | Kind::CleanUp { .. } | Kind::Reencode => {
+                action
+            }
         }
     }
 }
@@ -220,6 +226,7 @@ fn ending(kind: Kind, outcome: &Outcome, count: usize, place: &str) -> (Ending, 
     let summary = match kind {
         Kind::Copy => format!("Copied {items} to {place}"),
         Kind::Move => format!("Moved {items} to {place}"),
+        Kind::Rename => format!("Renamed {files}"),
         Kind::FixNames { names } => format!("Fixed {} in {files}", format::count(names, "name")),
         Kind::RemoveStreams { streams } => {
             format!("Removed {} from {files}", format::count(streams, "stream"))
