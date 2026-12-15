@@ -129,6 +129,15 @@ pub mod size {
     /// Clean Up's options: a switch of three choices, and one of two; and
     /// one of three whose choices run to two words (Re-encode's Audio).
     pub const MODE_SWITCH: Pixels = px(232.);
+    /// The lens bar above the file list, and its switch.
+    pub const LENS_BAR: Pixels = px(36.);
+    pub const LENS_SWITCH: Pixels = px(380.);
+    /// The width a tool lens's table wants. The inspector gives way for
+    /// it: to its narrowest, then altogether.
+    pub const LENS_COMFORT: Pixels = px(960.);
+    /// The label column of Settings, and the name column of the guide.
+    pub const SETTINGS_LABEL: Pixels = px(96.);
+    pub const GUIDE_NAME: Pixels = px(128.);
     pub const MODE_SWITCH_SMALL: Pixels = px(176.);
     pub const MODE_SWITCH_WIDE: Pixels = px(296.);
     /// Clean Up's table: the columns that hold a number or a state (Year,

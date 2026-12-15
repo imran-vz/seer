@@ -1795,7 +1795,7 @@ impl Reencode {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         if let Some(run) = &self.run {
-            let widths = job_widths(job_room(window));
+            let widths = job_widths(job_room(window, cx));
             let items = run.progress.items(range.start, range.len());
             let paused = self.paused(cx);
             return range
@@ -1806,7 +1806,7 @@ impl Reencode {
                 })
                 .collect();
         }
-        let widths = column_widths(table_room(window));
+        let widths = column_widths(table_room(window, cx));
         range
             .map(|r| match self.rows[r] {
                 Row::File(f) => self.render_file(f, widths, cx),
@@ -2106,15 +2106,15 @@ impl Reencode {
 
 /// The room the table's columns share in the sheet: the sheet's width less
 /// its margins and the tick that leads each row.
-fn table_room(window: &Window) -> Pixels {
-    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+fn table_room(window: &Window, cx: &App) -> Pixels {
+    let sheet = ui::docked_width(window, cx);
     sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2. - size::CHECKBOX - size::GAP
 }
 
 /// The room the job's columns share in the sheet: the sheet's width less
 /// its margins. Its rows have no tick.
-fn job_room(window: &Window) -> Pixels {
-    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+fn job_room(window: &Window, cx: &App) -> Pixels {
+    let sheet = ui::docked_width(window, cx);
     sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2.
 }
 
@@ -2223,7 +2223,8 @@ impl Render for Reencode {
         let (dismiss, confirm) = (this.clone(), this.clone());
         // A control that had the keyboard may have scrolled out of the
         // table: the sheet takes the keyboard back, so its keys still work.
-        if !self.focus.contains_focused(window, cx) {
+        // Docked, the sidebar and the titlebar may hold it instead.
+        if window.focused(cx).is_none() {
             let focus = self.focus.clone();
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
@@ -2234,6 +2235,7 @@ impl Render for Reencode {
         )
         .status(self.status())
         .focus(&self.focus)
+        .docked()
         .on_dismiss(move |_, cx| {
             dismiss.update(cx, |this, cx| this.close(cx)).ok();
         })
@@ -2261,7 +2263,7 @@ impl Render for Reencode {
             .into_any_element();
         }
 
-        let widths = column_widths(table_room(window));
+        let widths = column_widths(table_room(window, cx));
         let in_job = self.run.is_some();
         let table = match self.rows.is_empty() {
             true => div()
@@ -2299,7 +2301,7 @@ impl Render for Reencode {
                 // that chose them have no say in it.
                 .when(!in_job, |this| this.child(self.render_options(cx)))
                 .child(match in_job {
-                    true => self.render_job_header(job_widths(job_room(window)), cx),
+                    true => self.render_job_header(job_widths(job_room(window, cx)), cx),
                     false => self.render_header(widths, cx),
                 })
                 .child(
@@ -2452,7 +2454,6 @@ impl Render for Reencode {
                         .to_owned(),
                     false => format!("{} {originals}", plan_note(totals)),
                 })
-                .button(close("close-reencode", "Cancel", cx))
                 .button(
                     ui::Button::new("apply-reencode", label)
                         .primary()

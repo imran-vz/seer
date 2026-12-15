@@ -4,6 +4,7 @@ mod browser;
 mod chart;
 mod cleanup;
 mod devices;
+mod hints;
 mod inspector;
 mod jobs;
 mod library;
@@ -51,10 +52,12 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             // SEER_APPEARANCE=light|dark overrides the system setting, for checking both.
+            let mut saved = Saved::load();
             match std::env::var("SEER_APPEARANCE").as_deref() {
                 Ok("light") => native::set_appearance(Some(false)),
                 Ok("dark") => native::set_appearance(Some(true)),
-                _ => {}
+                // Settings › Appearance.
+                _ => native::set_appearance(saved.appearance.dark()),
             }
             // Seer's theme, and the kit controls (fields, popovers) mapped onto it.
             theme::apply(cx.window_appearance(), None, cx);
@@ -87,7 +90,6 @@ fn main() {
             })
             .detach();
 
-            let mut saved = Saved::load();
             // `seer <folder>` opens that folder instead of the last one.
             if let Some(folder) = std::env::args_os().nth(1).map(std::path::PathBuf::from) {
                 saved.folder = match seer_core::mtp::is_device_path(&folder) {
@@ -175,6 +177,9 @@ fn bind_keys(cx: &mut App) {
     bind!(C::Reveal, RevealInFinder, None);
     bind!(C::AnalyzeBitrate, AnalyzeBitrate, None);
     bind!(C::Find, Find, None);
+    bind!(C::RenameFiles, RenameFiles, None);
+    bind!(C::Settings, ShowSettings, None);
+    bind!(C::Guide, ShowGuide, None);
     bind!(C::CleanUp, CleanUp, None);
     bind!(C::Reencode, Reencode, None);
     bind!(C::ShowActivity, ShowActivity, None);

@@ -252,6 +252,25 @@ const NAMES_MEASURED: usize = 64;
 const JOB_ROWS: usize = 50;
 /// How long typed characters keep accumulating for type-to-select.
 const TYPEAHEAD: Duration = Duration::from_secs(1);
+/// The longest folder name a menu item quotes in full ("Clean Up “…”…").
+const SCOPE_CHARS: usize = 28;
+
+/// A folder's name for a menu item, cut in the middle when it is long so
+/// the menu stays narrow.
+fn scope_name(path: &Path) -> String {
+    let name = match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => platform::root_name().to_owned(),
+    };
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= SCOPE_CHARS {
+        return name;
+    }
+    let half = (SCOPE_CHARS - 1) / 2;
+    let head: String = chars[..half].iter().collect();
+    let tail: String = chars[chars.len() - half..].iter().collect();
+    format!("{}…{}", head.trim_end(), tail.trim_start())
+}
 
 pub struct Browser {
     dir: PathBuf,
@@ -311,6 +330,8 @@ pub struct Browser {
     /// can tell whether focus is about to go with it.
     activity_focus: FocusHandle,
     library: Entity<Library>,
+    /// The lens bar's counts for this folder.
+    hints: crate::hints::Cache,
     devices: Entity<Devices>,
     jobs: Entity<Jobs>,
     load: Option<Task<()>>,
@@ -397,6 +418,7 @@ impl Browser {
             focus: cx.focus_handle(),
             activity_focus: cx.focus_handle().tab_stop(true),
             library,
+            hints: Default::default(),
             devices,
             jobs,
             load: None,
@@ -814,6 +836,40 @@ impl Browser {
         cx.notify();
     }
 
+    /// The folder Clean Up and Re-encode look through: the one folder
+    /// selected, else the folder shown.
+    pub fn tool_root(&self) -> PathBuf {
+        match self.selection().as_slice() {
+            [only] if only.is_dir() && !mtp::is_device_path(&only.path) => only.path.clone(),
+            _ => self.dir.clone(),
+        }
+    }
+
+    /// What the tools would change among the videos listed here, for the
+    /// lens bar.
+    pub fn tool_counts(&self, cx: &App) -> crate::hints::Counts {
+        match self.loaded && self.error.is_none() && !mtp::is_device_path(&self.dir) {
+            true => self
+                .hints
+                .counts(&self.dir, &self.all, self.library.read(cx)),
+            false => Default::default(),
+        }
+    }
+
+    /// Selects nothing: a tool lens looks at the folder, not at a file.
+    pub fn select_none(&mut self, cx: &mut Context<Self>) {
+        if !self.selected.is_empty() {
+            self.set_selection(HashSet::new(), self.lead, cx);
+        }
+    }
+
+    /// A name is being edited in the list. Keys the list binds but the
+    /// field doesn't (Space, ⌥↑) are then the field's: their handlers
+    /// propagate, so the key is typed.
+    pub fn renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
     /// A right-click acts on the selection if the row is part of it, and on
     /// that row alone if it is not.
     fn secondary_click_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -878,6 +934,11 @@ impl Browser {
                 );
         };
         let single = selection.len() == 1;
+        let scope = self.tool_root();
+        let tools_off = on_device
+            || self.error.is_some()
+            || (scope == self.dir && !crate::cleanup::worth_reviewing(&self.all));
+        let scope = scope_name(&scope);
         let media = single && first.kind.is_probeable() && !on_device;
         let copy = match selection.len() {
             1 => "Copy".to_owned(),
@@ -903,6 +964,22 @@ impl Browser {
             Command::AnalyzeBitrate,
             Box::new(AnalyzeBitrate),
             !media,
+        ))
+        .separator()
+        // The folder's tools, named for what they would look through: the
+        // folder right-clicked, else the one shown. A full list has no
+        // blank space to right-click, so they are here too.
+        .item(item(
+            format!("Clean Up “{scope}”…").into(),
+            Box::new(CleanUp),
+            Command::CleanUp,
+            tools_off,
+        ))
+        .item(item(
+            format!("Re-encode “{scope}”…").into(),
+            Box::new(Reencode),
+            Command::Reencode,
+            tools_off,
         ))
         .separator()
         .item(item(
@@ -1670,10 +1747,30 @@ impl Browser {
                                 trigger: self.activity_focus.clone(),
                                 list: self.focus.clone(),
                             },
+                            Anchor::BottomRight,
                             cx,
                         )),
                 )
             })
+    }
+
+    /// The activity trigger for the lens bar, which stands in for the
+    /// status bar while a tool has the list's place. It opens downwards.
+    pub fn render_activity(&self, cx: &App) -> Option<AnyElement> {
+        let (activity, unresolved) = activity(cx)?;
+        Some(
+            activity_trigger(
+                activity,
+                unresolved,
+                Focus {
+                    trigger: self.activity_focus.clone(),
+                    list: self.focus.clone(),
+                },
+                Anchor::TopRight,
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 
     /// What the main pane says when it has no rows to show, or `None` when
@@ -1811,8 +1908,19 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, false, cx)))
             .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.step(-1, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.step(1, true, cx)))
-            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| this.select_end(false, cx)))
-            .on_action(cx.listener(|this, _: &MoveToLast, _, cx| this.select_end(true, cx)))
+            .on_action(cx.listener(|this, _: &MoveToFirst, _, cx| {
+                // While a name is edited the key is the field's.
+                match this.renaming() {
+                    true => cx.propagate(),
+                    false => this.select_end(false, cx),
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &MoveToLast, _, cx| match this.renaming() {
+                    true => cx.propagate(),
+                    false => this.select_end(true, cx),
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 let all = (0..this.rows.len()).collect();
                 this.set_selection(all, this.lead, cx);
@@ -2041,12 +2149,18 @@ fn activity_trigger(
     activity: Activity,
     unresolved: Unresolved,
     focus: Focus,
+    anchor: Anchor,
     cx: &App,
 ) -> impl IntoElement {
     let t = Theme::of(cx).clone();
     let jobs = Jobs::global(cx);
     let open = jobs.read(cx).details_open();
-    let chevron = ui::icon(IconName::ChevronUp, t.secondary_label)
+    // The chevron points where the popover opens.
+    let glyph = match anchor {
+        Anchor::TopRight => IconName::ChevronDown,
+        _ => IconName::ChevronUp,
+    };
+    let chevron = ui::icon(glyph, t.secondary_label)
         .size(size::ICON_SMALL)
         .flex_none();
     let ring = t.focus_shadow();
@@ -2122,7 +2236,7 @@ fn activity_trigger(
         .child(body)
         .child(chevron);
     ui::overlay_card(Popover::new("activity-details"), cx)
-        .anchor(Anchor::BottomRight)
+        .anchor(anchor)
         // Follows `Jobs`, so View › Show Activity can open it.
         .open(open)
         .on_open_change(move |open, _, cx| {

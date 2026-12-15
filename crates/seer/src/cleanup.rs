@@ -34,7 +34,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use names::{NameReview, Tab};
+use names::NameReview;
+pub use names::Tab;
 use seer_core::cleanup::{self, Copies, Counts, Names, Options, Plan, Rename, Subtitles};
 use seer_core::format;
 use seer_core::fs::{Entry, Kind, natural_cmp};
@@ -387,20 +388,23 @@ impl Column {
 }
 
 /// The width of each column in a table `room` wide: Year, Streams and
-/// Changes as their tokens say, and what is left shared out to Name (four
-/// parts), Video (two), Audio and Subtitles (three each), Name never under
-/// its floor.
+/// Changes as their tokens say, and what is left shared out in twelve
+/// parts to Name (three and a half, never under its floor), Video (two
+/// and a half, so "1080p H.264" is whole in a lens beside the sidebar),
+/// Audio and Subtitles (three each).
 fn column_widths(room: Pixels) -> [Pixels; 7] {
     let gaps = COLUMNS
         .iter()
         .fold(px(0.), |sum, column| sum + column.gap());
     let fixed = size::CLEANUP_YEAR + size::CLEANUP_STREAMS + size::CLEANUP_CHANGES;
-    let part = ((room - gaps - fixed) / 12.).max(size::CLEANUP_NAME_MIN / 4.);
+    let shared = (room - gaps - fixed).max(px(0.));
+    let name = (shared * 3.5 / 12.).max(size::CLEANUP_NAME_MIN).floor();
+    let part = (shared - name).max(px(0.)) / 8.5;
     COLUMNS.map(|column| match column {
-        Column::Name => (part * 4.).floor(),
+        Column::Name => name,
         Column::Year => size::CLEANUP_YEAR,
         Column::Streams => size::CLEANUP_STREAMS,
-        Column::Video => (part * 2.).floor(),
+        Column::Video => (part * 2.5).floor(),
         Column::Audio | Column::Subtitles => (part * 3.).floor(),
         Column::Changes => size::CLEANUP_CHANGES,
     })
@@ -462,6 +466,28 @@ impl Focusable for Cleanup {
 }
 
 impl Cleanup {
+    /// The tab showing: the lens bar's Names or Streams.
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Shows `tab`, keeping what the walk found. Not while a job this
+    /// view started is running.
+    pub fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.switch_tab(tab, cx);
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Clean Up opened on `tab`: File Names for Rename Files.
+    pub fn on_tab(root: PathBuf, options: Options, tab: Tab, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(root, options, cx);
+        this.switch_tab(tab, cx);
+        this
+    }
+
     pub fn new(root: PathBuf, options: Options, cx: &mut Context<Self>) -> Self {
         let mut this = Cleanup {
             root,
@@ -891,7 +917,12 @@ impl Cleanup {
                 this.unread = unread;
                 this.files = files;
                 this.sync(cx);
-                this.scan_streams(cx);
+                // Opened on File Names (Rename Files), the walk feeds that
+                // tab; Streams reads the files when it is switched to.
+                match this.tab {
+                    Tab::Streams => this.scan_streams(cx),
+                    Tab::FileNames => this.check_names(cx),
+                }
             })
             .ok();
         })
@@ -1940,7 +1971,7 @@ impl Cleanup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let widths = column_widths(table_room(window));
+        let widths = column_widths(table_room(window, cx));
         range
             .map(|r| match self.rows[r] {
                 Row::File(f) if self.tab == Tab::FileNames => self.render_name(f, r, cx),
@@ -2065,8 +2096,8 @@ impl Cleanup {
 
 /// The room the table's columns share in the sheet: the sheet's width less
 /// its margins and the chevron that leads each row.
-fn table_room(window: &Window) -> Pixels {
-    let sheet = size::SHEET_FILL_MAX.min(window.viewport_size().width - size::SHEET_GUTTER * 2.);
+fn table_room(window: &Window, cx: &App) -> Pixels {
+    let sheet = ui::docked_width(window, cx);
     sheet - size::HAIRLINE * 2. - size::SHEET_PADDING * 2. - row_lead()
 }
 
@@ -2232,7 +2263,8 @@ impl Render for Cleanup {
         let (dismiss, confirm) = (this.clone(), this.clone());
         // A control that had the keyboard may have scrolled out of the
         // table: the sheet takes the keyboard back, so its keys still work.
-        if !self.focus.contains_focused(window, cx) {
+        // Docked, the sidebar and the titlebar may hold it instead.
+        if window.focused(cx).is_none() {
             let focus = self.focus.clone();
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
@@ -2243,6 +2275,7 @@ impl Render for Cleanup {
         )
         .status(self.status())
         .focus(&self.focus)
+        .docked()
         .on_dismiss(move |_, cx| {
             // Escape closes; a running clean-up carries on in the background.
             dismiss.update(cx, |this, cx| this.close(cx)).ok();
@@ -2273,10 +2306,7 @@ impl Render for Cleanup {
             .into_any_element();
         }
 
-        if !self.applying() {
-            sheet = sheet.accessory(self.tabs(cx));
-        }
-        let widths = column_widths(table_room(window));
+        let widths = column_widths(table_room(window, cx));
         let table = match self.rows.is_empty() {
             true => div()
                 .flex()
@@ -2402,17 +2432,16 @@ impl Render for Cleanup {
                 1 => format!(" Rewritten without re-encoding. The original goes to the {trash}."),
                 _ => format!(" Rewritten without re-encoding. Originals go to the {trash}."),
             };
+            // Before anything is applied there is nothing to cancel: Files
+            // and Escape leave the lens.
+            let done = self
+                .files
+                .iter()
+                .any(|file| file.cleaned)
+                .then(|| close("close-cleanup", "Done", cx));
             sheet
                 .note(format!("{}{rewrite}", plan_note(totals)))
-                .button(close(
-                    "close-cleanup",
-                    if self.files.iter().any(|file| file.cleaned) {
-                        "Done"
-                    } else {
-                        "Cancel"
-                    },
-                    cx,
-                ))
+                .when_some(done, |sheet, done| sheet.button(done))
                 .button(
                     ui::Button::new("apply-cleanup", label)
                         .primary()

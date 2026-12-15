@@ -4,7 +4,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Tab {
+pub enum Tab {
     Streams,
     FileNames,
 }
@@ -24,20 +24,7 @@ pub(super) struct NameReview {
 }
 
 impl Cleanup {
-    pub(super) fn tabs(&self, cx: &mut Context<Self>) -> Div {
-        let weak = cx.entity().downgrade();
-        div().w(size::MODE_SWITCH_SMALL).child(ui::tabs(
-            "cleanup-tabs",
-            &[(Tab::Streams, "Streams"), (Tab::FileNames, "File Names")],
-            self.tab,
-            move |tab, _, cx| {
-                weak.update(cx, |this, cx| this.switch_tab(tab, cx)).ok();
-            },
-            cx,
-        ))
-    }
-
-    fn switch_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(super) fn switch_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.applying() || self.tab == tab {
             return;
         }
@@ -77,7 +64,7 @@ impl Cleanup {
 
     /// Recheck the destinations on entry and when the scope changes. The
     /// task owns the result, so leaving this tab discards a pending check.
-    fn check_names(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_names(&mut self, cx: &mut Context<Self>) {
         self.scanning = true;
         self.order.clear();
         self.rows.clear();
@@ -392,23 +379,34 @@ impl Cleanup {
                 note.push_str(" Audio, video and subtitles stay as they are.");
             }
         }
-        let close = ui::Button::new("close-cleanup", if done > 0 { "Done" } else { "Cancel" })
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
+        let close = |label: &'static str, cx: &mut Context<Self>| {
+            ui::Button::new("close-cleanup", label)
+                .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+        };
         let sheet = sheet.note(note);
         if done > 0 && count == 0 && !self.scanning {
-            return sheet.button(close.primary());
+            return sheet.button(close("Done", cx).primary());
         }
+        // Cancel stops the check; with nothing renamed yet there is nothing
+        // else to leave, and Files and Escape do that.
+        let close = match (self.scanning, done) {
+            (true, _) => Some(close("Cancel", cx)),
+            (false, 0) => None,
+            (false, _) => Some(close("Done", cx)),
+        };
         let label = if self.scanning || count == 0 {
             "Rename".to_owned()
         } else {
             format!("Rename {}", format::count(count, "File"))
         };
-        sheet.button(close).button(
-            ui::Button::new("apply-cleanup", label)
-                .primary()
-                .disabled(self.scanning || count == 0)
-                .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
-        )
+        sheet
+            .when_some(close, |sheet, close| sheet.button(close))
+            .button(
+                ui::Button::new("apply-cleanup", label)
+                    .primary()
+                    .disabled(self.scanning || count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
+            )
     }
 }
 

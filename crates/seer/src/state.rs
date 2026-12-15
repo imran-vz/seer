@@ -4,6 +4,27 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Light, dark, or whatever the system is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// Dark or light when forced, `None` to follow the system.
+    pub fn dark(self) -> Option<bool> {
+        match self {
+            Appearance::System => None,
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Saved {
@@ -22,6 +43,13 @@ pub struct Saved {
     pub clean_up: seer_core::cleanup::Options,
     /// The rules Re-encode was last run with.
     pub reencode: seer_core::reencode::Options,
+    /// Settings › Appearance.
+    pub appearance: Appearance,
+    /// Settings › Suggestions: the inspector says what a folder's tools
+    /// would change.
+    pub hints: bool,
+    /// The welcome has been shown once.
+    pub welcomed: bool,
 }
 
 impl Default for Saved {
@@ -38,6 +66,9 @@ impl Default for Saved {
             window: None,
             clean_up: Default::default(),
             reencode: Default::default(),
+            appearance: Appearance::System,
+            hints: true,
+            welcomed: false,
         }
     }
 }

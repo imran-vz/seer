@@ -3,7 +3,7 @@
 
 use crate::actions::*;
 use crate::browser::{self, Browser, BrowserEvent, SidePanes, folder_name};
-use crate::cleanup::{self, Cleanup, CleanupEvent};
+use crate::cleanup::{self, Cleanup, CleanupEvent, Tab as CleanUpTab};
 use crate::devices::{Devices, Dragged};
 use crate::inspector::{Inspector, InspectorEvent};
 use crate::jobs::Jobs;
@@ -11,7 +11,7 @@ use crate::native;
 use crate::platform::{self, Command, MenuPlacement, Side};
 use crate::preview::{Preview, PreviewEvent};
 use crate::reencode::{Reencode as ReencodeSheet, ReencodeEvent};
-use crate::state::Saved;
+use crate::state::{Appearance, Saved};
 use crate::theme::{self, Theme, size, text};
 use crate::ui::{self, Tip as _};
 use gpui_kit::assets::IconName;
@@ -73,16 +73,6 @@ impl CleanUpState {
         self == CleanUpState::Ready
     }
 
-    /// The button's tooltip when it is off.
-    fn tip(self) -> Option<&'static str> {
-        match self {
-            CleanUpState::Ready => None,
-            CleanUpState::NoVideos => Some("No videos in this folder"),
-            CleanUpState::OnDevice => Some("Videos can’t be cleaned up on a device"),
-            CleanUpState::Unreadable => Some("This folder can’t be read"),
-        }
-    }
-
     /// What the status bar says when the command is chosen anyway.
     fn notice(self) -> Option<&'static str> {
         match self {
@@ -112,6 +102,11 @@ impl CleanUpState {
     }
 }
 
+mod lens;
+mod panels;
+use lens::Lens;
+use panels::Panel;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Pane {
     Sidebar,
@@ -140,6 +135,31 @@ impl Panes {
             .into_iter()
             .flatten()
             .fold(px(0.), |sum, width| sum + width + size::HAIRLINE)
+    }
+}
+
+/// The panes beside a tool lens, whose table is wider than the file list:
+/// the inspector narrows to `narrowest` for [`size::LENS_COMFORT`], and
+/// where that isn't enough it gives way altogether. The saved choice is
+/// kept; it comes back with the Files lens or a wider window.
+fn fit_lens(panes: Panes, viewport: Pixels, narrowest: Pixels) -> Panes {
+    let room = |panes: Panes| viewport - panes.beside_list();
+    let Some(inspector) = panes.inspector else {
+        return panes;
+    };
+    if room(panes) >= size::LENS_COMFORT {
+        return panes;
+    }
+    let short = size::LENS_COMFORT - room(panes);
+    match inspector - short >= narrowest {
+        true => Panes {
+            inspector: Some(inspector - short),
+            ..panes
+        },
+        false => Panes {
+            inspector: None,
+            ..panes
+        },
     }
 }
 
@@ -272,9 +292,17 @@ pub struct Workspace {
     places_menu: ui::KeyMenu,
     /// Disks being ejected.
     ejecting: Vec<PathBuf>,
-    /// The About sheet is open.
-    about: bool,
+    /// A lens to dock once the folder it was asked for is reached.
+    pending_lens: Option<Lens>,
+    /// The About, Settings or guide sheet that is open.
+    panel: Option<Panel>,
     about_focus: FocusHandle,
+    /// Settings › Appearance.
+    appearance: Appearance,
+    /// Settings › Suggestions.
+    hints: bool,
+    /// The welcome has been shown.
+    welcomed: bool,
     /// Where keyboard focus was when a sheet or the Places overlay opened;
     /// it goes back there when it closes.
     return_focus: Option<WeakFocusHandle>,
@@ -340,6 +368,10 @@ impl Workspace {
             },
         )
         .detach();
+        let hints = saved.hints;
+        inspector.update(cx, |inspector, cx| inspector.set_hints(hints, cx));
+        // The first launch says what Seer can do.
+        cx.defer_in(window, |this, window, cx| this.welcome_once(window, cx));
         let placeholder = search_placeholder(browser.read(cx).dir());
         let search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -412,6 +444,8 @@ impl Workspace {
                     if let Some(state) = CleanUpState::of(&dir, false, None) {
                         this.clean_up = state;
                     }
+                    // A lens goes along to the new folder.
+                    this.retarget_tool(window, cx);
                 }
                 BrowserEvent::Listed => {
                     let (dir, listing, unreadable, filtered) = {
@@ -517,8 +551,12 @@ impl Workspace {
             place_bounds: Rc::default(),
             places_menu: ui::KeyMenu::default(),
             ejecting: Vec::new(),
-            about: false,
+            pending_lens: None,
+            panel: None,
             about_focus: cx.focus_handle(),
+            appearance: saved.appearance,
+            hints: saved.hints,
+            welcomed: saved.welcomed,
             return_focus: None,
             resizing: None,
             save: None,
@@ -536,7 +574,7 @@ impl Workspace {
 
     /// Whether a modal sheet is open; the window underneath stays put.
     fn modal(&self) -> bool {
-        self.cleanup.is_some() || self.reencode.is_some() || self.about || self.preview.is_some()
+        self.panel.is_some() || self.preview.is_some()
     }
 
     /// Notes where keyboard focus is, to return it there when the sheet or
@@ -561,6 +599,10 @@ impl Workspace {
         // Nothing to search in an empty folder.
         if self.modal() || !self.can_search(cx) {
             return;
+        }
+        // Search narrows the file list.
+        if self.tool_docked() {
+            self.show_files(window, cx);
         }
         self.close_places(false, window, cx);
         self.search_open = true;
@@ -670,13 +712,17 @@ impl Workspace {
 
     /// [`Workspace::panes`], with the sidebar asked for or not.
     fn fit_with(&self, viewport: Pixels, sidebar: bool, cx: &App) -> Panes {
-        fit(
+        let panes = fit(
             viewport,
             self.comfort(cx),
             sidebar.then_some(self.sidebar_wanted()),
             self.inspector_visible
                 .then_some((self.inspector_width, size::INSPECTOR.0)),
-        )
+        );
+        match self.tool_docked() {
+            true => fit_lens(panes, viewport, size::INSPECTOR.0),
+            false => panes,
+        }
     }
 
     /// The list width that shows the folder's five columns.
@@ -873,6 +919,9 @@ impl Workspace {
             ascending,
             clean_up: self.clean_up_options,
             reencode: self.reencode_options,
+            appearance: self.appearance,
+            hints: self.hints,
+            welcomed: self.welcomed,
             window: frame.map(|b| {
                 [
                     b.origin.x.into(),
@@ -915,7 +964,7 @@ impl Workspace {
     /// Opens Clean Up for everything under this folder: its videos in one
     /// table, with what could be tidied in each. Keys go to the sheet until
     /// it closes; then back to the list.
-    fn open_clean_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_clean_up(&mut self, tab: CleanUpTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal() {
             return;
         }
@@ -924,20 +973,42 @@ impl Workspace {
                 .update(cx, |browser, cx| browser.say(notice, cx));
             return;
         }
-        let root = self.browser.read(cx).dir().to_owned();
+        let root = self.browser.read(cx).tool_root();
+        // Already docked on this folder: its other tab, with what the
+        // walk found.
+        if let Some(cleanup) = &self.cleanup
+            && cleanup.read(cx).root() == root
+        {
+            cleanup.update(cx, |cleanup, cx| cleanup.show_tab(tab, cx));
+            cx.notify();
+            return;
+        }
+        let lens = match tab {
+            CleanUpTab::FileNames => Lens::Names,
+            CleanUpTab::Streams => Lens::Streams,
+        };
+        if self.reach(lens, &root, cx) {
+            self.dock_clean_up(root, tab, window, cx);
+        }
+    }
+
+    /// Docks Clean Up on `root`, in the list's place.
+    fn dock_clean_up(
+        &mut self,
+        root: PathBuf,
+        tab: CleanUpTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_tool(cx);
         self.close_places(false, window, cx);
-        self.remember_focus(window, cx);
         let options = self.clean_up_options;
-        let cleanup = cx.new(|cx| Cleanup::new(root, options, cx));
+        let cleanup = cx.new(|cx| Cleanup::on_tab(root, options, tab, cx));
         cx.subscribe_in(
             &cleanup,
             window,
             |this, _, event: &CleanupEvent, window, cx| match event {
-                CleanupEvent::Done => {
-                    this.cleanup = None;
-                    this.restore_focus(window, cx);
-                    cx.notify();
-                }
+                CleanupEvent::Done => this.show_files(window, cx),
                 CleanupEvent::Options(options) => {
                     this.clean_up_options = *options;
                     this.schedule_save(window, cx);
@@ -959,7 +1030,7 @@ impl Workspace {
         if self.modal() {
             return;
         }
-        let dir = self.browser.read(cx).dir().to_owned();
+        let dir = self.browser.read(cx).tool_root();
         let parked_here = self
             .parked_reencode
             .as_ref()
@@ -973,7 +1044,16 @@ impl Workspace {
                 .update(cx, |browser, cx| browser.say(notice, cx));
             return;
         }
-        self.present_reencode(dir, window, cx);
+        if self
+            .reencode
+            .as_ref()
+            .is_some_and(|sheet| sheet.read(cx).root() == dir)
+        {
+            return;
+        }
+        if self.reach(Lens::Reencode, &dir, cx) {
+            self.present_reencode(dir, window, cx);
+        }
     }
 
     /// Show Re-encode: brings back the sheet that was sent to the
@@ -989,10 +1069,14 @@ impl Workspace {
             .parked_reencode
             .take_if(|sheet| sheet.read(cx).running(cx) || !reencoding);
         if let Some(sheet) = parked {
+            self.leave_tool(cx);
             self.close_places(false, window, cx);
-            self.remember_focus(window, cx);
             sheet.read(cx).focus_handle(cx).focus(window, cx);
+            // The breadcrumb says what it looks through.
+            let root = sheet.read(cx).root().to_owned();
             self.reencode = Some(sheet);
+            self.reach(Lens::Reencode, &root, cx);
+            self.pending_lens = None;
             cx.notify();
             return;
         }
@@ -1012,10 +1096,10 @@ impl Workspace {
     /// stays while its re-encode runs, for Show Re-encode to bring back;
     /// one whose re-encode has ended gives way to it.
     fn present_reencode(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_tool(cx);
         self.parked_reencode
             .take_if(|sheet| !sheet.read(cx).running(cx));
         self.close_places(false, window, cx);
-        self.remember_focus(window, cx);
         let options = self.reencode_options;
         let sheet = cx.new(|cx| ReencodeSheet::new(root, options, cx));
         cx.subscribe_in(
@@ -1024,14 +1108,12 @@ impl Workspace {
             |this, sheet, event: &ReencodeEvent, window, cx| match event {
                 ReencodeEvent::Done => {
                     this.reencode = None;
-                    this.restore_focus(window, cx);
-                    cx.notify();
+                    this.show_files(window, cx);
                 }
                 ReencodeEvent::Background => {
                     this.reencode = None;
                     this.parked_reencode = Some(sheet.clone());
-                    this.restore_focus(window, cx);
-                    cx.notify();
+                    this.show_files(window, cx);
                 }
                 ReencodeEvent::Options(options) => {
                     this.reencode_options = *options;
@@ -1048,6 +1130,11 @@ impl Workspace {
     /// Space: shows the selected file at the size of the window, or closes
     /// the preview when it is open.
     fn quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Space in a name being edited is a space.
+        if self.preview.is_none() && self.browser.read(cx).renaming() {
+            cx.propagate();
+            return;
+        }
         if self.preview.is_some() {
             self.close_preview(window, cx);
             return;
@@ -1084,22 +1171,11 @@ impl Workspace {
 
     /// Opens the About sheet: the name, version and what Seer is for.
     fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal() {
-            return;
-        }
-        self.close_places(false, window, cx);
-        self.remember_focus(window, cx);
-        self.about = true;
-        self.about_focus.focus(window, cx);
-        cx.notify();
+        self.show_panel(Panel::About, window, cx);
     }
 
     fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about {
-            self.about = false;
-            self.restore_focus(window, cx);
-            cx.notify();
-        }
+        self.close_panel(window, cx);
     }
 
     fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1573,11 +1649,20 @@ impl Workspace {
                 "Inspector",
             ),
         };
-        let tip = format!("{} {name}", if shown { "Hide" } else { "Show" });
+        // A tool lens has taken the inspector's room: it is still on, and
+        // comes back with the list.
+        let yielded =
+            pane == Pane::Inspector && !shown && self.inspector_visible && self.tool_docked();
+        let tip = match (yielded, shown) {
+            (true, _) => format!("{name} returns with Files"),
+            (false, true) => format!("Hide {name}"),
+            (false, false) => format!("Show {name}"),
+        };
         ui::IconButton::new(id, glyph, tip)
             .command(command)
             .accessible_label(name)
-            .pressed(shown)
+            .pressed(shown || yielded)
+            .disabled(yielded)
             .on_click(cx.listener(move |this, _, window, cx| this.toggle(pane, window, cx)))
     }
 
@@ -1642,7 +1727,7 @@ impl Workspace {
         };
         // The list's controls sit between GAP on either side.
         let room = viewport - trailing_box - crumbs_start - size::GAP * 2. - size::DRAG_MIN;
-        let clean_up_label = "Clean Up…";
+        let clean_up_label = panels::TOOLS;
         let labelled = size::BUTTON_PADDING * 2.
             + size::ICON
             + size::GAP_SMALL
@@ -1749,28 +1834,8 @@ impl Workspace {
                 .into_any_element(),
         };
 
-        // Off on a device, where there are no files to read, in a folder
-        // with neither a video nor a folder in it, and in one that can't be
-        // read; on again as soon as a listing says otherwise.
-        let clean_up_off = !self.clean_up.available();
-        let clean_up_tip = self
-            .clean_up
-            .tip()
-            .unwrap_or(platform::label(Command::CleanUp));
-        let clean_up = cx.listener(|this, _, window, cx| this.open_clean_up(window, cx));
-        let clean_up = match show_label {
-            true => ui::Button::new("clean-up", clean_up_label)
-                .icon(IconName::BrushCleaning)
-                .tip(clean_up_tip, Some(Command::CleanUp))
-                .disabled(clean_up_off)
-                .on_click(clean_up)
-                .into_any_element(),
-            false => ui::IconButton::new("clean-up", IconName::BrushCleaning, clean_up_tip)
-                .command(Command::CleanUp)
-                .disabled(clean_up_off)
-                .on_click(clean_up)
-                .into_any_element(),
-        };
+        // Every tool by name, in one menu.
+        let clean_up = self.tools_menu(show_label, cx);
 
         let sidebar_shown = panes.sidebar.is_some() || self.places_overlay;
 
@@ -1997,7 +2062,7 @@ impl Render for Workspace {
         let modal = self.modal();
         let places_overlay =
             (self.places_overlay && !modal).then(|| self.render_places_overlay(window, cx));
-        let about = self.about.then(|| self.render_about(cx));
+        let about = self.render_panel(cx);
 
         div()
             .relative()
@@ -2022,6 +2087,15 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(|this, _: &About, window, cx| this.show_about(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.show_panel(Panel::Settings, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowGuide, window, cx| {
+                this.show_panel(Panel::Guide, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowWelcome, window, cx| {
+                this.show_panel(Panel::Welcome, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowMainMenu, window, cx| this.show_main_menu(window, cx)),
             )
@@ -2055,9 +2129,12 @@ impl Render for Workspace {
                     }))
             })
             .when(can.allows(Needs::CleanUp), |this| {
-                this.on_action(
-                    cx.listener(|this, _: &CleanUp, window, cx| this.open_clean_up(window, cx)),
-                )
+                this.on_action(cx.listener(|this, _: &CleanUp, window, cx| {
+                    this.open_clean_up(CleanUpTab::Streams, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &RenameFiles, window, cx| {
+                    this.open_clean_up(CleanUpTab::FileNames, window, cx)
+                }))
                 .on_action(
                     cx.listener(|this, _: &Reencode, window, cx| this.open_reencode(window, cx)),
                 )
@@ -2130,7 +2207,16 @@ impl Render for Workspace {
                             .h_full()
                             // Opaque, so only the sidebar shows the window's blur.
                             .bg(t.surface_content)
-                            .child(self.browser.clone()),
+                            .flex()
+                            .flex_col()
+                            .child(self.render_lens_bar(cx))
+                            .child(div().flex_1().min_h_0().map(|this| {
+                                match (&self.cleanup, &self.reencode) {
+                                    (Some(cleanup), _) => this.child(cleanup.clone()),
+                                    (None, Some(sheet)) => this.child(sheet.clone()),
+                                    (None, None) => this.child(self.browser.clone()),
+                                }
+                            })),
                     )
                     .when_some(panes.inspector, |this, width| {
                         this.child(self.divider(Pane::Inspector, cx)).child(
@@ -2146,8 +2232,6 @@ impl Render for Workspace {
             .children(places_overlay)
             .children(self.places_menu.render())
             // Last, so their scrim covers the whole window, titlebar included.
-            .children(self.cleanup.clone())
-            .children(self.reencode.clone())
             .children(about)
             .children(self.preview.clone())
     }
@@ -2367,7 +2451,7 @@ fn locations() -> Vec<Place> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
-    use super::{common_folder, fit, folder_name, platform, trail};
+    use super::{common_folder, fit, fit_lens, folder_name, platform, trail};
     use crate::browser::{list_comfort, list_essential};
     use crate::theme::size;
     use gpui_kit::{Pixels, px};
@@ -2418,6 +2502,27 @@ mod tests {
     #[test]
     fn the_five_column_list_is_648pt() {
         assert_eq!(mixed(), px(648.));
+    }
+
+    #[test]
+    fn the_inspector_gives_way_to_a_tool_lens() {
+        // At the default window a lens can't have its width beside both
+        // panes, so the inspector goes; the sidebar stays.
+        let both = fit(px(1180.), mixed(), Some(SIDEBAR), Some(INSPECTOR));
+        let lens = fit_lens(both, px(1180.), INSPECTOR.1);
+        assert_eq!(lens.inspector, None);
+        assert_eq!(lens.sidebar, both.sidebar);
+        // A little short: it narrows instead.
+        let both = fit(px(1440.), mixed(), Some(SIDEBAR), Some(INSPECTOR));
+        let lens = fit_lens(both, px(1440.), INSPECTOR.1);
+        assert_eq!(lens.inspector, Some(px(278.)));
+        assert_eq!(px(1440.) - lens.beside_list(), size::LENS_COMFORT);
+        // Wide enough: nothing changes.
+        let both = fit(px(1600.), mixed(), Some(SIDEBAR), Some(INSPECTOR));
+        assert_eq!(
+            fit_lens(both, px(1600.), INSPECTOR.1).inspector,
+            both.inspector
+        );
     }
 
     #[test]

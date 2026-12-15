@@ -11,7 +11,7 @@ This document outlines the planned features and development milestones for Seer.
 - 🟢 Native Mac app in Rust and GPUI, with FFmpeg linked in-process
 - 🟢 File browser with directory navigation
 - 🟢 Basic metadata display
-- 🟢 Theme switching (system/light/dark)
+- 🟢 Theme switching (system/light/dark) in Settings
 - 🟢 Restored window state
 
 ### v0.2.0 - Advanced File Management ✅

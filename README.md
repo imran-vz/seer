@@ -25,7 +25,12 @@ built to are in [DESIGN.md](DESIGN.md).
 - **Name suggestions** — Clean `Title (Year)` and `Show (Year) - S01E02 - Episode Title` names, worked out offline from the file name, with optional suggestions from Anthropic, OpenAI or OpenRouter using your own API key (stored in the Keychain; only text is sent)
 - **File operations** — Copy, move, rename, new folder, Reveal in Finder, Move to Trash; a folder on the same APFS disk is cloned in one call, and copies to another disk run several files at once, faster than `cp` and `ditto` in every case measured
 - **Cache** — Analysis results persist in SQLite, keyed by a file fingerprint, so a file that changes is analysed again
-- **Restored window state** and light and dark appearance
+- **Lenses** — A bar above the list switches the same folder between Files, Names, Streams and Re-encode. Each tool opens in place of the list instead of over the window, the sidebar stays, and a number beside each says how many videos here it would change.
+- **Tools menu** — One button in the titlebar names every tool with its shortcut: Rename Files, Clean Up, Re-encode, Analyse Bit Rate, Activity, Settings and the guide. Every row's right-click menu ends with Clean Up and Re-encode for its folder, or for the folder you right-clicked
+- **Suggestions** — With nothing selected, the inspector says what the tools would change in the folder ("2 file names could be tidier", "4 videos could be smaller"), each with the button that opens the tool. Settings turns them off
+- **Settings** (⌘,) — Light, dark or the system's appearance, and suggestions on or off, applied at once
+- **Seer Guide** (Help menu) — What each tool does, where it is and its shortcut; shown as a welcome the first time Seer opens
+- **Restored window state**
 
 ### Not ported yet
 

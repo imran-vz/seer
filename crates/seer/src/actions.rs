@@ -21,9 +21,14 @@ actions!(
         NewFolder,
         Rename,
         RevealInFinder,
+        RenameFiles,
         CleanUp,
         Reencode,
         MoveToTrash,
+        ShowSettings,
+        // Help
+        ShowGuide,
+        ShowWelcome,
         // Edit
         Copy,
         Paste,
@@ -306,6 +311,8 @@ pub fn command_menus() -> Vec<CommandMenu> {
             entries: vec![
                 item!(platform::label(C::About), About, None, N::Nothing),
                 Entry::Separator,
+                cmd!(Settings, ShowSettings, N::Nothing),
+                Entry::Separator,
                 Entry::Services,
                 Entry::Separator,
                 cmd!(Hide, Hide, N::Nothing),
@@ -326,13 +333,17 @@ pub fn command_menus() -> Vec<CommandMenu> {
         cmd!(Reveal, RevealInFinder, N::Local),
         Entry::Separator,
         cmd!(AnalyzeBitrate, AnalyzeBitrate, N::SingleMedia),
+        cmd!(RenameFiles, RenameFiles, N::CleanUp),
         cmd!(CleanUp, CleanUp, N::CleanUp),
         cmd!(Reencode, Reencode, N::CleanUp),
         Entry::Separator,
         cmd!(MoveToTrash, MoveToTrash, N::Selection),
     ];
     if !mac {
-        // Quit lives in the app menu on the Mac; elsewhere it ends File.
+        // Settings and Quit live in the app menu on the Mac; elsewhere
+        // they end File.
+        file.push(Entry::Separator);
+        file.push(cmd!(Settings, ShowSettings, N::Nothing));
         file.push(Entry::Separator);
         file.push(cmd!(Quit, Quit, N::Nothing));
     }
@@ -411,6 +422,13 @@ pub fn command_menus() -> Vec<CommandMenu> {
             ],
         });
     }
+    menus.push(CommandMenu {
+        name: "Help",
+        entries: vec![
+            cmd!(Guide, ShowGuide, N::Nothing),
+            item!("Welcome to Seer", ShowWelcome, None, N::Nothing),
+        ],
+    });
     menus
 }
 

@@ -264,8 +264,14 @@ pub enum Command {
     NewFolder,
     Rename,
     Reveal,
+    /// Clean Up, opened on its File Names tab.
+    RenameFiles,
     CleanUp,
     Reencode,
+    /// Appearance and hints.
+    Settings,
+    /// What Seer can do and where each tool is.
+    Guide,
     MoveToTrash,
     Copy,
     Paste,
@@ -355,6 +361,9 @@ pub fn label(command: Command) -> &'static str {
         MoveToFirst => "First Item",
         MoveToLast => "Last Item",
         AnalyzeBitrate => "Analyse Bit Rate",
+        RenameFiles => "Rename Files…",
+        Settings => "Settings…",
+        Guide => "Seer Guide",
         ShowActivity => "Show Activity",
         ShowReencode => "Show Re-encode",
         MainMenu => "Main Menu",
@@ -479,6 +488,11 @@ pub fn keys(command: Command, os: Os) -> &'static [&'static str] {
         // PowerToys Peek take Space too.
         QuickLook => pick(mac, &["space", "cmd-y"], &["space"]),
         // Browsers' Downloads: Ctrl-J; ⇧⌘J is free in Finder.
+        // ⌘R is Reveal; ⇧⌘R is free in Finder and in Files.
+        RenameFiles => pick(mac, &["shift-cmd-r"], &["ctrl-shift-r"]),
+        Settings => pick(mac, &["cmd-,"], &["ctrl-,"]),
+        // The Mac's Help key; F1 everywhere else.
+        Guide => pick(mac, &["cmd-?"], &["f1"]),
         ShowActivity => pick(mac, &["shift-cmd-j"], &["ctrl-j"]),
         ShowReencode => &[],
         // There is no Main Menu on the Mac: the menu bar has the commands.
@@ -647,6 +661,9 @@ mod tests {
             GoForward,
             AnalyzeBitrate,
             ShowActivity,
+            RenameFiles,
+            Settings,
+            Guide,
         ] {
             for keys in keys(command, Os::Mac) {
                 assert!(!format_keys(keys, Os::Mac).is_empty(), "{command:?}");

@@ -60,8 +60,33 @@ come from each vendor's guidelines (see Platforms). The rest are Seer's.
   menu button ("Parent folders", 28pt, nearest first). The parent folds too
   when there is no room for it. A parent is capped at 140pt and the current
   folder at the room left, both truncated in the middle with the full name
-  in a tooltip. Home shows as its name. Trailing: search, a labelled "Clean
-  Up…" button (icon only, with a tooltip, when narrow), inspector toggle.
+  in a tooltip. Home shows as its name. Trailing: search, a labelled "Tools"
+  menu button (icon only, with a tooltip, when narrow), inspector toggle.
+  **Tools names every tool in one place** (`Workspace::tools_menu`,
+  `ui::MenuButton::labelled`): Rename Files…, Clean Up…, Re-encode…, then
+  Analyse Bit Rate and Show Activity, then Settings… and Seer Guide, each
+  with its shortcut and disabled when it cannot run.
+- **Lens bar** (`workspace/lens.rs`, `size::LENS_BAR` 36pt, over the list
+  only, hairline below). One segmented control (`ui::counted_tabs`, 380pt):
+  Files, Names, Streams, Re-encode. Files is the list. Each of the others
+  puts its tool where the list was (Clean Up's File Names and Streams,
+  and Re-encode) on the folder shown; the titlebar and sidebar stay. Beside
+  a tool's name, in secondary, is how many of the videos listed here it
+  would change, from the same counts as Suggestions; none shows no number.
+  The Tools menu, the shortcuts and a row's menu arrive at the same lens;
+  a row's menu on a folder goes to that folder first, so the breadcrumb
+  always names what the tool reads. Escape, the footer's Cancel or Done,
+  and Files give the list back. So does going to another folder: a tool
+  reads everything below its folder, and a click in the sidebar must not
+  start that on a whole disk. A tool lens needs `size::LENS_COMFORT`
+  (960pt): the inspector narrows to leave that, and hides when it cannot
+  (`fit_lens`), and returns with the list; while it is out its titlebar
+  toggle stays filled, is disabled, and says "Inspector returns with
+  Files". A tool has no status bar, so the activity trigger moves to the
+  trailing end of the lens bar while one is docked, opening downwards. A
+  lens footer has no Cancel before anything is applied (Files and Escape
+  leave); Cancel is only for a scan in progress, and Done follows work.
+  A device has no tool lenses.
 - Search yields before the folder title does: 180pt, then 144pt when the
   titlebar is tight, then a 28pt search button that expands into the field
   on click or Find. Its placeholder names the folder ("Search Movies"), in
@@ -242,7 +267,8 @@ chart is not grey on grey when the accent is Graphite.
   hidden one.
 - Clean Up's table: Year 40, Streams 56 and Changes 132 are fixed
   (`size::CLEANUP_YEAR`, `CLEANUP_STREAMS`, `CLEANUP_CHANGES`); the rest
-  is shared out to Name (four parts), Video (two), Audio and Subtitles
+  is shared out in twelve parts to Name (three and a half), Video (two
+  and a half), Audio and Subtitles
   (three each), Name never under 96pt (`CLEANUP_NAME_MIN`). A stream's
   Rename and Remove marks each take 80pt (`CLEANUP_MARK`), so they line
   up down the table. Its rule switches are 232pt for three choices and
@@ -468,7 +494,13 @@ All in `ui.rs`; see its doc comments for signatures.
   the Mac; Edit › Show Context Menu) opens the list's menu under the lead
   row's name (scrolling it into view first), the folder's menu at the top
   of the list when nothing is selected, and a place's menu under that
-  place. Escape gives the keyboard back to the row.
+  place. Escape gives the keyboard back to the row. **A row's menu ends
+  with the folder's tools**, named for what they would look through
+  ("Clean Up “Movies”…", "Re-encode “Movies”…"): a full list has no blank
+  space to right-click, so the folder menu alone can't be their only
+  pointer route. With one folder selected they name that folder and run
+  on it (`Browser::tool_root`), as do the commands and their shortcuts.
+  A long name is cut in the middle so the menu stays narrow.
 - **Popover.** Overlay surface, card radius, 12pt padding, rises above what
   it covers. Outside click and Escape dismiss; focus returns to what opened
   it.
@@ -488,8 +520,13 @@ All in `ui.rs`; see its doc comments for signatures.
   back and forward. Return renames. Space (or Cmd-Y) is Quick Look. Cmd-Delete moves to
   Trash. Cmd-Shift-N new folder. Cmd-Shift-. toggles hidden files. Cmd-F
   search. Cmd-Opt-I inspector. Cmd-Opt-S sidebar. Cmd-R reveal in Finder.
-  Cmd-B analyse bit rate. Cmd-Shift-K Clean Up. Cmd-Shift-J
-  shows activity. Ctrl-Return opens the focused row's context menu
+  Cmd-B analyse bit rate. Cmd-Shift-R Rename Files (Clean Up on its
+  File Names tab). Cmd-Shift-K Clean Up. Cmd-Shift-E Re-encode.
+  Cmd-Shift-J shows activity. Cmd-, Settings. Cmd-? the guide (F1
+  elsewhere). **A key the list binds is the field's while a name is
+  edited**: Space types a space and Option-Up and Option-Down move the
+  caret (their handlers propagate while `Browser::renaming`), so Quick
+  Look never opens over a rename. Ctrl-Return opens the focused row's context menu
   (Shift+F10 or the Menu key elsewhere).
 - **Quick Look.** Space opens a preview of the lead selected row and
   Space or Escape closes it. While it is open the arrows (and Home, End)
@@ -499,7 +536,7 @@ All in `ui.rs`; see its doc comments for signatures.
   skip 5 seconds; Page Up and Page Down scroll pages and text. Cmd-Down
   opens the file, as a double-click would. Nothing on a phone is read
   without copying it, so a device's file says so instead.
-- **Menus.** App and Window (Mac only), File, Edit, View, Go, from one table
+- **Menus.** App and Window (Mac only), File, Edit, View, Go, Help, from one table
   (`actions::command_menus`). Unavailable items are disabled, not hidden,
   from one `actions::Availability` (selection, clipboard, history, Clean Up
   eligibility, activity) that the Main Menu, the context menu and the
@@ -579,8 +616,10 @@ All in `ui.rs`; see its doc comments for signatures.
   readout. The aggregate trace is labelled "All streams"; a mixed
   aggregate is drawn so it cannot be taken for a video-only trace, which is
   `data_video`; audio-only files draw in `data_audio`.
-- **Clean Up.** One sheet that fills the window (`Sheet::fill`). Streams
-  opens first. File Names shares the folder listing, but each tab has
+- **Clean Up.** Two lenses, Names and Streams, docked in the list's place
+  (`Sheet::docked`: no scrim, title or focus trap; rules, table, and a
+  footer on the raised surface). Clean Up… opens Streams and Rename Files…
+  opens Names. File Names shares the folder listing, but each tab has
   its own ticks, sort and Show filter. Only the active tab applies changes.
   **File Names** starts with the current folder. Include subfolders
   extends the review to every video below it. The table pairs each
@@ -656,8 +695,8 @@ All in `ui.rs`; see its doc comments for signatures.
   Home and End scroll the table, as do the arrows while the sheet itself
   holds focus; otherwise see Sheet.
 - **Re-encode.** The one place Seer gives up quality for space, so it
-  says what each file costs and saves before anything starts. One sheet
-  that fills the window (`Sheet::fill`), built like Clean Up: rules, a
+  says what each file costs and saves before anything starts. One lens,
+  docked in the list's place and built like Clean Up: rules, a
   table, a footer, one job. Cmd-Shift-E. **Rules** are segmented controls
   and are remembered: Resolution (Keep, 1440p, 1080p; a picture is fitted
   inside the size, never stretched and never enlarged), Encoder (Fast:
@@ -796,8 +835,8 @@ All in `ui.rs`; see its doc comments for signatures.
   estimate Re-encode shows (each row's Time, the footer's total) is
   scaled by how the chosen encoder's last 20 timed files kept to theirs,
   read again after every file. The speeds measured on an M4 Mac mini
-  are only where it starts. Run in Background hides
-  the sheet but keeps it as it was (rules, filters, ticks, sort, scroll):
+  are only where it starts. Run in Background goes back to the
+  list but keeps the lens as it was (rules, filters, ticks, sort, scroll):
   View › Show Re-encode, Show Videos in the activity popover, or
   Re-encode again in the same folder while the job runs brings it back.
   The activity popover has the same Pause and Stop After This File, and
@@ -814,12 +853,35 @@ All in `ui.rs`; see its doc comments for signatures.
   lowered as they start (`seer_core::priority`), so an idle Mac encodes
   at full speed and a busy one stays quick. The system's own hardware
   encoder threads are left to the system.
-- **Modality.** Sheets for a task on the current window (bulk rename, stream
-  cleanup). Popovers for transient detail (jobs). A sheet that starts a job
-  is a view of it, never its owner: closing the sheet leaves the job
-  running. Alerts only for destructive
-  or failed actions, with verb-labelled buttons. Settings is its own window
-  and applies immediately.
+- **Modality.** A tool on the folder (bulk rename, stream cleanup,
+  re-encode) is a lens in the list's place, not a sheet: nothing is
+  covered and the window still navigates. Sheets only for the small
+  panels and Quick Look. Popovers for transient detail (jobs). A lens that
+  starts a job is a view of it, never its owner: leaving the lens leaves
+  the job running. Alerts only for destructive
+  or failed actions, with verb-labelled buttons. Settings applies immediately.
+- **Settings, the guide and the welcome** (`workspace/panels.rs`). Three
+  small sheets, one open at a time, each closed by Escape, Return or its
+  one Primary. **Settings** (Cmd-,; the app menu on the Mac, File
+  elsewhere; Tools) has Appearance (System, Light, Dark; a segmented
+  control, applied through the app's appearance so the theme follows) and
+  Suggestions (one checkbox). Both are saved with the window's state.
+  **Seer Guide** (Help; Tools) lists every tool under Look, Tidy, Shrink
+  and Alongside: its name, one or two sentences on what it does, where it
+  is on screen, and its shortcut from `platform::shortcut`, so the guide
+  cannot name a key the app doesn't bind. **Welcome to Seer** is the same
+  list under a greeting, shown once at the first launch (`Saved::welcomed`)
+  and again from Help.
+- **Suggestions.** With nothing selected and Suggestions on, the folder
+  summary has a Suggestions section: up to three lines, each a count from
+  the videos listed and the Small button that opens the tool ("2 file
+  names could be tidier" Rename Files…; "1 video has stream names to fix"
+  Clean Up…; "4 videos could be smaller" Re-encode…). The counts use the
+  tools' own rules (`naming::suggest`, `titles::review`,
+  `reencode::plan` with the default rules) on what has been probed, and
+  are kept until the listing or the probes change. Nothing is said when
+  nothing would change, on a device, or with Suggestions off. A hint is
+  always a fact about these files, never a tip.
 - **Motion.** 0.2s ease-out for pane collapse and disclosure; tooltips after
   600ms. Nothing else animates. Reduce Motion turns these off.
 - **Devices.** An Android device connected by USB appears in the sidebar
@@ -926,8 +988,12 @@ are designed, not verified.
 
 - real Windows 11, GNOME and KDE builds and their captures, with caption
   insets, the user's button layout and text scale read from the host;
-- a Settings window (Settings applies immediately and is its own window,
-  never a page in the main one) and a sidebar foot to open it from (F4-5);
+- Settings in a window of its own (today a sheet), with the AI service
+  and key, the subtitle language Clean Up keeps, and Re-encode's defaults;
+- a selection sent to a tool lens (today a lens reads the whole folder),
+  the inspector's one-file tools in bulk, and a grouped list (see the
+  layout review);
+- a lens that stays while browsing, once a scan can be bounded;
 - a keyboard disclosure under the folder bar listing each file and its
   bytes (today a pointer tooltip names a segment), a keyboard route to an
   inspector title that still clips after two lines, and a disclosure for a

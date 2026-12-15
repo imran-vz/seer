@@ -935,7 +935,30 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> Div {
-    segments(id, items, selected, on_select, false, cx)
+    segments(id, items, &[], selected, on_select, false, cx)
+}
+
+/// The lens bar's tabs: [`tabs`] whose labels may carry a count, what
+/// that lens would change in the folder shown ("Names 2"). The count is
+/// in secondary with tabular figures, and read as part of the tab's name.
+pub fn counted_tabs<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    items: &[(T, &'static str)],
+    counts: &[Option<usize>],
+    selected: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> Div {
+    segments(id, items, counts, selected, on_select, true, cx)
+}
+
+/// The width a docked sheet (a lens) has for its table: the window less
+/// the panes beside the list.
+pub fn docked_width(window: &Window, cx: &App) -> Pixels {
+    let beside = cx
+        .try_global::<crate::browser::SidePanes>()
+        .map_or(px(0.), |panes| panes.0);
+    (window.viewport_size().width - beside).max(size::LIST_MIN)
 }
 
 /// [`segmented`] for a set of tabs (the inspector's): the same control and
@@ -947,12 +970,13 @@ pub fn tabs<T: Copy + PartialEq + 'static>(
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> Div {
-    segments(id, items, selected, on_select, true, cx)
+    segments(id, items, &[], selected, on_select, true, cx)
 }
 
 fn segments<T: Copy + PartialEq + 'static>(
     id: &'static str,
     items: &[(T, &'static str)],
+    counts: &[Option<usize>],
     selected: T,
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
     tabs: bool,
@@ -966,7 +990,7 @@ fn segments<T: Copy + PartialEq + 'static>(
             .map(|i| kept_focus(&SEGMENT_FOCUS, (id, i).into(), cx))
             .collect(),
     );
-    let count = items.len();
+    let total = items.len();
     // With no chosen segment among the items, the first takes the tab stop.
     let stop = values.iter().position(|v| *v == selected).unwrap_or(0);
     let group = div()
@@ -984,6 +1008,11 @@ fn segments<T: Copy + PartialEq + 'static>(
             let focus = t.focus_shadow();
             let (values, handles) = (values.clone(), handles.clone());
             let step = on_select.clone();
+            let count = counts.get(i).copied().flatten().filter(|n| *n > 0);
+            let name: SharedString = match count {
+                Some(n) => format!("{label}, {n} to change").into(),
+                None => (*label).into(),
+            };
             div()
                 .id((id, i))
                 .flex_1()
@@ -997,9 +1026,10 @@ fn segments<T: Copy + PartialEq + 'static>(
                     true => this.role(Role::Tab).aria_selected(active),
                     false => this.role(Role::RadioButton).aria_toggled(active.into()),
                 })
-                .aria_label(*label)
+                .aria_label(name)
                 .aria_position_in_set(i + 1)
-                .aria_size_of_set(count)
+                .aria_size_of_set(total)
+                .gap(size::GAP_SMALL)
                 .text_color(if active { t.label } else { t.secondary_label })
                 .when(active, |this| {
                     this.bg(t.thumb)
@@ -1030,6 +1060,13 @@ fn segments<T: Copy + PartialEq + 'static>(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| on_select(value, window, cx))
                 .child(*label)
+                .children(count.map(|n| {
+                    div()
+                        .font_features(theme::tabular())
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.secondary_label)
+                        .child(n.to_string())
+                }))
         }));
     div()
         .flex()
@@ -1465,6 +1502,8 @@ impl RenderOnce for Breadcrumb {
 enum MenuGlyph {
     Icon(IconName),
     Text(SharedString),
+    /// An icon and the button's name, drawn as a Secondary button.
+    Labelled(IconName),
 }
 
 /// A borderless 28pt button that opens a menu: the "Main Menu" button on
@@ -1510,6 +1549,21 @@ impl MenuButton {
         MenuButton {
             base: div().id(id),
             glyph: MenuGlyph::Text(glyph.into()),
+            label: label.into(),
+            open: false,
+        }
+    }
+
+    /// A button that shows its icon and its name, with a Secondary
+    /// button's fill and border: the titlebar's "Tools".
+    pub fn labelled(
+        id: impl Into<ElementId>,
+        icon: IconName,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        MenuButton {
+            base: div().id(id),
+            glyph: MenuGlyph::Labelled(icon),
             label: label.into(),
             open: false,
         }
@@ -1579,7 +1633,15 @@ impl RenderOnce for MenuButton {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(size::ICON_BUTTON)
+            .map(|this| match self.glyph {
+                MenuGlyph::Labelled(_) => this
+                    .px(size::BUTTON_PADDING)
+                    .gap(size::GAP_SMALL)
+                    .bg(t.control)
+                    .border(size::HAIRLINE)
+                    .border_color(t.border),
+                _ => this.w(size::ICON_BUTTON),
+            })
             .h(size::CONTROL)
             .rounded(size::RADIUS_CONTROL)
             .focusable()
@@ -1590,6 +1652,12 @@ impl RenderOnce for MenuButton {
             .when(self.open, |this| this.bg(t.fill_on))
             .text_color(ink)
             .map(|this| match self.glyph {
+                MenuGlyph::Labelled(name) => this
+                    .text_size(text::BODY)
+                    .line_height(text::BODY_LINE)
+                    .text_color(t.label)
+                    .child(Icon::new(name).with_size(size::ICON).text_color(t.label))
+                    .child(self.label.clone()),
                 MenuGlyph::Icon(name) => {
                     this.child(Icon::new(name).with_size(size::ICON).text_color(ink))
                 }
@@ -2212,6 +2280,7 @@ pub struct Sheet {
     accessory: Option<AnyElement>,
     body: Option<AnyElement>,
     fill: bool,
+    docked: bool,
     note: Option<AnyElement>,
     buttons: Vec<AnyElement>,
     focus: Option<FocusHandle>,
@@ -2228,6 +2297,7 @@ impl Sheet {
             accessory: None,
             body: None,
             fill: false,
+            docked: false,
             note: None,
             buttons: Vec::new(),
             focus: None,
@@ -2258,6 +2328,16 @@ impl Sheet {
     /// Fills the window: see [`Sheet`]. The body runs edge to edge.
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self
+    }
+
+    /// Docks the sheet in the pane it is a child of, in place of the
+    /// file list: a lens. No scrim, no title (the lens bar names it), the
+    /// status line over the body and the footer as the pane's action bar.
+    /// The keyboard is not kept inside it, so the sidebar and the titlebar
+    /// stay in reach. With no body, the status line is centred in the pane.
+    pub fn docked(mut self) -> Self {
+        self.docked = true;
         self
     }
 
@@ -2294,7 +2374,7 @@ impl RenderOnce for Sheet {
         let t = Theme::of(cx).clone();
         let viewport = window.viewport_size();
         let gutter = size::SHEET_GUTTER;
-        let (compact, fill) = (self.body.is_none(), self.fill);
+        let (compact, fill, docked) = (self.body.is_none(), self.fill, self.docked);
         let width = match (fill, compact) {
             (true, _) => size::SHEET_FILL_MAX,
             (false, true) => size::SHEET_WIDTH_COMPACT,
@@ -2310,12 +2390,13 @@ impl RenderOnce for Sheet {
         let margin = size::SHEET_PADDING;
         let (dismiss, confirm) = (self.on_dismiss, self.on_confirm);
         let own_focus = self.focus.clone();
-        let trap = self.focus.clone();
+        let trap = self.focus.clone().filter(|_| !docked);
         // Just opened (the owner focused the sheet), or the focused control
         // is gone: move focus to the first control once this frame is
         // drawn, so its tab stops are known.
         if let Some(handle) = &self.focus
             && !fill
+            && !docked
             && (handle.is_focused(window) || !handle.contains_focused(window, cx))
         {
             let handle = handle.clone();
@@ -2331,13 +2412,17 @@ impl RenderOnce for Sheet {
             .role(Role::Dialog)
             .aria_label(name)
             .when_some(about, |this, about| this.aria_description(about))
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(t.scrim)
+            .map(|this| match docked {
+                true => this.relative().size_full().flex().flex_col(),
+                false => this
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.scrim),
+            })
             .font_family(t.font.clone())
             .when_some(self.focus, |this, focus| this.track_focus(&focus))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2367,51 +2452,70 @@ impl RenderOnce for Sheet {
                 div()
                     .flex()
                     .flex_col()
-                    .w(width)
-                    .map(|this| match fill {
-                        true => this.h(height),
-                        false => this.max_h(height),
-                    })
                     .overflow_hidden()
-                    .bg(t.surface_overlay)
-                    .border_1()
-                    .border_color(t.border_overlay)
-                    .rounded(size::RADIUS_OVERLAY)
-                    .shadow(t.overlay_shadow())
+                    .map(|this| match (docked, fill) {
+                        (true, _) => this.w_full().flex_1().min_h_0().bg(t.surface_content),
+                        (false, true) => this.w(width).h(height),
+                        (false, false) => this.w(width).max_h(height),
+                    })
+                    .when(!docked, |this| {
+                        this.bg(t.surface_overlay)
+                            .border_1()
+                            .border_color(t.border_overlay)
+                            .rounded(size::RADIUS_OVERLAY)
+                            .shadow(t.overlay_shadow())
+                    })
                     .text_size(text::BODY)
                     .line_height(text::BODY_LINE)
                     .text_color(t.label)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_start()
-                            .gap(size::PANE_PADDING)
-                            .px(margin)
-                            .pt(margin)
-                            .pb(size::PANE_PADDING)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(size::GAP_TINY)
-                                    .child(title(self.title, cx))
-                                    .when_some(self.status, |this, status| {
-                                        this.child(
-                                            div()
-                                                .text_size(text::SMALL)
-                                                .line_height(text::SMALL_LINE)
-                                                .text_color(t.secondary_label)
-                                                .child(status),
-                                        )
-                                    }),
-                            )
-                            .when_some(self.accessory, |this, accessory| {
-                                this.child(div().flex_none().child(accessory))
-                            }),
-                    )
+                    // Docked with nothing to list: what it says, centred.
+                    .when(docked && compact, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(margin)
+                                .text_color(t.secondary_label)
+                                .children(self.status.clone()),
+                        )
+                    })
+                    .when(!(docked && compact), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_start()
+                                .gap(size::PANE_PADDING)
+                                .px(margin)
+                                .map(|this| match docked {
+                                    true => this.pt(size::GAP).pb(size::GAP),
+                                    false => this.pt(margin).pb(size::PANE_PADDING),
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(size::GAP_TINY)
+                                        .when(!docked, |this| this.child(title(self.title, cx)))
+                                        .when_some(self.status, |this, status| {
+                                            this.child(
+                                                div()
+                                                    .text_size(text::SMALL)
+                                                    .line_height(text::SMALL_LINE)
+                                                    .text_color(t.secondary_label)
+                                                    .child(status),
+                                            )
+                                        }),
+                                )
+                                .when_some(self.accessory, |this, accessory| {
+                                    this.child(div().flex_none().child(accessory))
+                                }),
+                        )
+                    })
                     .when_some(self.body, |this, body| {
                         this.child(
                             div()
@@ -2433,7 +2537,8 @@ impl RenderOnce for Sheet {
                             .items_center()
                             .gap(size::GAP)
                             .px(margin)
-                            .map(|this| match compact {
+                            .when(docked, |this| this.bg(t.surface_raised))
+                            .map(|this| match compact && !docked {
                                 // Under the status line, no band of its own.
                                 true => this.pt(size::GAP_SMALL).pb(margin),
                                 false => this

@@ -128,6 +128,10 @@ pub struct Inspector {
     model_field: Entity<InputState>,
     key_field: Entity<InputState>,
     request: Option<Task<()>>,
+    /// Settings › Suggestions.
+    hints: bool,
+    /// The folder's suggestion counts.
+    hint_counts: crate::hints::Cache,
 }
 
 impl EventEmitter<InspectorEvent> for Inspector {}
@@ -186,6 +190,8 @@ impl Inspector {
                     .placeholder("API key")
             }),
             request: None,
+            hints: true,
+            hint_counts: Default::default(),
         }
     }
 
@@ -579,6 +585,98 @@ impl Inspector {
     /// Whether a search is narrowing the list. The summary then says that
     /// its numbers are the whole folder's ("Whole folder · 11 items").
     /// Another folder starts unfiltered.
+    /// Settings › Suggestions: whether the folder summary says what the
+    /// tools would change.
+    pub fn set_hints(&mut self, hints: bool, cx: &mut Context<Self>) {
+        self.hints = hints;
+        cx.notify();
+    }
+
+    /// What Rename Files, Clean Up and Re-encode would find among the
+    /// videos listed in this folder, each with the button that opens it.
+    /// Nothing when there is nothing to suggest, on a device, or when
+    /// suggestions are off.
+    fn render_hints(&self, folder: &Folder, entries: &[Entry], cx: &App) -> Option<Div> {
+        if !self.hints || seer_core::mtp::is_device_path(&folder.dir) {
+            return None;
+        }
+        let counts = self
+            .hint_counts
+            .counts(&folder.dir, entries, self.library.read(cx));
+        if !counts.any() {
+            return None;
+        }
+        let (names, streams, smaller) = (counts.names, counts.streams, counts.smaller);
+        let t = Theme::of(cx);
+        let plural = |n: usize, one: &str, many: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        let line = |id: &'static str,
+                    text: String,
+                    command: Command,
+                    action: fn() -> Box<dyn Action>| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(size::GAP)
+                .min_h(size::CONTROL_SMALL + size::GAP_SMALL)
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(text::SMALL)
+                        .line_height(text::SMALL_LINE)
+                        .text_color(t.label)
+                        .font_features(theme::tabular())
+                        .child(text),
+                )
+                .child(
+                    div().flex_none().child(
+                        ui::Button::new(id, platform::label(command))
+                            .small()
+                            .tip(platform::label(command), Some(command))
+                            .on_click(move |_, window, cx| window.dispatch_action(action(), cx)),
+                    ),
+                )
+        };
+        Some(
+            scoped_section("Suggestions", None, cx)
+                .when(names > 0, |this| {
+                    this.child(line(
+                        "hint-names",
+                        plural(
+                            names,
+                            "file name could be tidier",
+                            "file names could be tidier",
+                        ),
+                        Command::RenameFiles,
+                        || Box::new(crate::actions::RenameFiles),
+                    ))
+                })
+                .when(streams > 0, |this| {
+                    this.child(line(
+                        "hint-streams",
+                        plural(
+                            streams,
+                            "video has stream names to fix",
+                            "videos have stream names to fix",
+                        ),
+                        Command::CleanUp,
+                        || Box::new(crate::actions::CleanUp),
+                    ))
+                })
+                .when(smaller > 0, |this| {
+                    this.child(line(
+                        "hint-smaller",
+                        plural(smaller, "video could be smaller", "videos could be smaller"),
+                        Command::Reencode,
+                        || Box::new(crate::actions::Reencode),
+                    ))
+                }),
+        )
+    }
+
     pub fn set_filtered(&mut self, filtered: bool, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.as_mut() else {
             return;
@@ -1551,6 +1649,7 @@ impl Inspector {
         summary_pane("folder-summary")
             .child(header(icon(), name, subtitle, pane, window, cx))
             .children(media)
+            .children(self.render_hints(folder, entries, cx))
             .children(totals.render_codecs(self.rail(), self.value_width(), window, cx))
             .when(!has_media, |this| {
                 let prompt = note("No media here. Select a file to see its details.", cx);
